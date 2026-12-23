@@ -102,6 +102,63 @@ aside, .warning { padding: 16px 18px; border-left: 4px solid #177e71; background
 .week small { display: block; margin-top: 4px; font-weight: 600 }
 .week + aside p + p { margin-top: 8px }
 .closed { display: grid; place-items: center }
+.trial { margin-top: 18px }
+.trial summary { display: flex; align-items: center; gap: 12px; cursor: pointer; font-size: 21px;
+  font-weight: 700; letter-spacing: -.025em; min-height: 48px; color: var(--ink); list-style: none }
+.trial summary::-webkit-details-marker { display: none }
+.trial summary small { color: var(--accent); letter-spacing: .02em; font-weight: 650; margin-bottom: 3px }
+.trial summary::after { content: '+'; margin-left: auto; border-radius: 50%; width: 38px; text-align: center;
+  color: var(--accent); background: #e7f6f0; font-size: 26px; font-weight: 500 }
+.trial[open] summary::after { content: '−' }
+.trial [hidden] { display: none }
+.trial > p, .trial fieldset p { font-size: 15px; margin-block: 6px 12px }
+.trial-layout { display: grid; grid-template-columns: 1.2fr 1fr; gap: 24px; align-items: start; margin-top: 22px }
+.trial-layout > * { min-width: 0 }
+.trial fieldset + fieldset, .trial [data-custom], .trial [data-delay], .trial [data-on-call] { margin-top: 17px }
+.trial legend { font-size: 17px; font-weight: 700 }
+.trial :is([data-custom], [data-delay], [data-on-call]) { padding: 14px; background: #f2f6f6; border-radius: 12px }
+.trial .scenarios, .trial-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+.trial .scenarios span { font-size: 15px; min-height: 48px }
+.trial .scenarios label:nth-child(3):nth-last-child(3) { grid-column: span 2 }
+.trial-pair { margin-block: 8px }
+.trial :is(select,input[type=time]) { display: block; font: inherit; color: var(--ink);
+  font-weight: 500; width: 100%; min-width: 0; min-height: 48px; padding: 7px 9px;
+  margin-top: 4px; border: 1px solid #90a6ae; border-radius: 9px; background: white }
+.trial-notify, .trial-days { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
+.trial-notify { align-items: center; flex-wrap: nowrap; font-weight: 500; min-height: 48px; cursor: pointer }
+.trial-notify input { width: 20px; height: 20px; flex-shrink: 0; accent-color: var(--accent) }
+.trial-days label { flex: 1; position: relative; cursor: pointer }
+.trial-days input { position: absolute; width: 1px; height: 1px; opacity: 0 }
+.trial-days span { display: grid; place-items: center; background: white; border: 1px solid var(--line);
+  min-height: 46px; min-width: 45px; border-radius: 9px; font-size: 14px }
+.trial-days :checked + span { color: white; background: var(--accent) }
+.trial-days :focus-visible + span { outline: 3px solid #a74c07 }
+.trial-review { position: sticky; top: 14px; padding: clamp(16px, 2.2vw, 24px); background: #edf7f4;
+  border: 1px solid #cce6dc; border-radius: 16px; font-size: 16px }
+.trial-review h3 { font-size: 23px; line-height: 1.2; letter-spacing: -.03em; margin: 8px 0 16px }
+.trial-review p { font-size: 15px; margin-top: 4px }
+.trial-review ol { list-style: none; counter-reset: flow }
+.trial-review li { position: relative; padding: 0 0 16px 38px; counter-increment: flow }
+.trial-review li::before { content: counter(flow); position: absolute; top: 0; left: 0;
+  border-radius: 50%; width: 27px; height: 27px; line-height: 27px; text-align: center;
+  font-weight: 650; font-size: 14px; color: white; background: var(--accent) }
+.trial-alt { border-top: 1px solid #c5ded5; padding-top: 14px }
+.trial-review .trial-check { background: white; color: var(--ink); border-radius: 10px; padding: 12px;
+  margin-top: 14px; font-size: 14px; font-weight: 550 }
+.trial-end { display: flex; align-items: center; justify-content: space-between; gap: 18px;
+  border-top: 1px solid var(--line); margin-top: 22px; padding-top: 18px }
+.trial-end button { flex-shrink: 0; background: #eef3f3; color: var(--ink); min-height: 48px }
+.trial-end button:hover { background: #dbe9e8 }
+@media (max-height: 700px) { .trial-review { position: static } }
+@media (max-width: 760px) {
+  .trial-layout { grid-template-columns: minmax(0, 1fr) }
+  .trial-review { position: static }
+}
+@media (max-width: 510px) {
+  .trial .scenarios, .trial-pair { grid-template-columns: minmax(0, 1fr) }
+  .trial .scenarios label:nth-child(3):nth-last-child(3) { grid-column: auto }
+  .trial-end { flex-direction: column; align-items: stretch }
+}
 @media (min-width: 951px) and (max-height: 900px) {
   header .wrap { min-height: 68px }
   main { padding-block: 20px calc(20px + env(safe-area-inset-bottom)) }

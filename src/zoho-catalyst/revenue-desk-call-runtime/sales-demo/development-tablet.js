@@ -5,6 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { scenarios, validateScenario, excludedServices, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 const { TTL } = require('./visit-journal');
+const { walkthrough, mountWalkthrough } = require('./coverage-walkthrough');
 
 const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').replaceAll('\r\n', '\n');
 // Keep the setup form in memory. The host validates the entire selection
@@ -238,6 +239,9 @@ if (!display && clear && typeof BroadcastChannel === 'function') {
   } catch { /* Other tabs retain their own visibility and expiry guards. */ }
 }`;
 
+const trialScript = `'use strict';
+(${mountWalkthrough.toString().replaceAll('\r\n', '\n')})(document.querySelector('[data-walkthrough]'));`;
+
 const digest = value => createHash('sha256').update(value).digest('base64');
 const tabletHeaders = Object.freeze({
   'Content-Type': 'text/html; charset=utf-8',
@@ -247,7 +251,7 @@ const tabletHeaders = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${digest(css)}'; script-src 'sha256-${digest(script)}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+  'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${digest(css)}'; script-src 'sha256-${digest(script)}' 'sha256-${digest(trialScript)}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
 });
 
 const escape = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -572,7 +576,22 @@ function sample() {
     <aside><strong>Which call still needs attention?</strong>
       <p>The office confirmed Monday’s callback. Friday’s drain request still needs follow-up.
       The existing job and the out-of-area call are excluded from new requests.</p>
-      <p>No jobs or revenue have been confirmed in this example.</p></aside></section>`;
+      <p>No jobs or revenue have been confirmed in this example.</p></aside></section>
+    <details class="practice">
+      <summary>What if the same homeowner calls twice?</summary>
+      <div class="eyebrow">Separate fictional example</div>
+      <h2>One clogged drain, two calls</h2>
+      <p>The homeowner calls Thursday at 8 p.m. and again Friday at 9 a.m. The office is closed Thursday evening.
+      On Friday, assume nobody picks up if the office rings first. The weekly totals above stay the same.</p>
+      ${facts([
+        ['After hours', 'Sylvara takes Thursday’s call. The office keeps Friday. Friday’s outcome is unknown here.'],
+        ['Daytime overflow', 'Only Friday reaches Sylvara after a verified unanswered ring. Check earlier messages before counting new work.'],
+        ['After hours + overflow', 'Two connected calls, one verified missed ring and one request. Link Friday’s repeat to Thursday’s callback.'],
+        ['Around the clock', 'Sylvara answers both calls first. Neither call proves the office missed a ring.'],
+        ['Custom hours', 'With a 6 p.m. to 7 a.m. window, Sylvara takes Thursday’s call. Friday follows the usual phone rules.'],
+      ])}
+      <p>Keep one callback owner. An inbox alert does not prove anyone called back or booked the job.</p>
+    </details>`;
 }
 
 // A separate one-way label prevents a journal key, action proof or display
@@ -595,7 +614,7 @@ function tabletBase(basePath) {
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, assignProof, displayRef, checkRef, receiptRef, visitPaths, refreshOnly,
   assignmentPath = visitPaths?.request, managePath = visitPaths?.prepare, hasReader, visit, closed, request,
-  serviceProof, serviceCheckedAt, checkingVoice,
+  serviceProof, serviceCheckedAt, checkingVoice, discussTest,
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, pairing, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
@@ -625,6 +644,14 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   const pendingMs = active && !display && !request && instant(pendingHangupAt) ? now - pendingHangupAt : undefined;
   if (!validAliasProjection(delivery, request, hangupAt, now)
     || (delivery?.aliasOnly && (!active || !linked || assignment !== 'linked'))) delivery = { status: 'held' };
+  // A held or unfinished call takes precedence over the free-test discussion.
+  // A delivery visit needs receipt evidence. A sender-free visit has no inbox.
+  const receiptAt = delivery?.aliasOnly ? delivery.sylvaraObservedAt : delivery?.receivedAt;
+  const complete = assignment === 'linked' && request?.callbackConfirmed === true
+    && (delivery?.status === 'not_sent' || (['pending', 'uncertain', 'accepted'].includes(delivery?.status)
+      && instant(receiptAt) && receiptAt >= (hangupAt ?? request.confirmedAt) && receiptAt <= now));
+  const trial = discussTest === true && active && refreshOnly === true && page === 'request'
+    && ((assignment === 'unassigned' && !request) || complete);
   // An assignment verifies a visit association, never the current carrier route.
   const routing = !refreshOnly && (assignment === 'unassigned' || (!hasReader && !assignment && !request))
     ? ' Telephone routing is off.' : '';
@@ -696,7 +723,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (refreshOnly && request && !display
-        ? `<div class="result-controls">${controls}</div>` + panel : panel + controls);
+        ? `<div class="result-controls">${controls}</div>` + panel : panel + controls)
+      + (trial ? walkthrough() : '');
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
@@ -711,11 +739,11 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${review ? 'Review business details' : display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${direct}${watch}${clear}${manage ? ' data-manage="' + manage + '"' : ''}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${direct}${watch}${clear}${trial ? ' data-trial-plan' : ''}${manage ? ' data-manage="' + manage + '"' : ''}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>
-    ${interactive || clear ? '<script>' + script + '</script>' : ''}</body></html>`;
+    ${interactive || clear ? '<script>' + script + '</script>' : ''}${trial ? '<script>' + trialScript + '</script>' : ''}</body></html>`;
 }
 
 // Only a rejected setup is known to precede every write. A lost POST

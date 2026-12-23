@@ -532,7 +532,11 @@ test('the direct mount reopens the same approved company and starts a single per
   assert.equal((await t.open(base + '/stop', manage.stop ?? manage.proof)).statusCode, 303);
   assert.equal(t.reads.length, count);
   assert.equal(t.selections.length, 3);
-  assert.doesNotMatch(clean.html, /Sewer Service|lead-review|lead-continue|Review saved Lead/);
+  assert.match(request.html, /data-trial-plan/);
+  assert.match(request.html, /Plan the free test/);
+  assert.doesNotMatch(request.html, /action="[^"]*lead-continue"/);
+  assert.doesNotMatch(clean.html, /Sewer Service|lead-review|lead-continue|Review saved Lead|Plan the free test/);
+  assert.doesNotMatch(manage.html, /Plan the free test/);
   for (const value of [target.leadId, target.orgHash, t.selection.review.launch.browser]) {
     assert.ok(!JSON.stringify([t.reviewPath, prepared, started, request, clean, t.rows.slice(1)]).includes(value));
   }

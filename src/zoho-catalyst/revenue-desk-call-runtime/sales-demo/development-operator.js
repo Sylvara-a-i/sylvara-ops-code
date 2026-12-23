@@ -766,6 +766,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
       delivery, assignment, linkedUntil, officeProof, reviewProof, checkRef, receiptRef, leadProof, refreshOnly,
       serviceProof, serviceCheckedAt, checkingVoice,
+      discussTest: mounted && direct && show && page === 'request' && state?.source === 'selected',
       assignProof: ownsVisit && selector && page === 'request' && assignment === 'unassigned'
         ? assignmentRef(nonce, subject, selector) : undefined,
       hasReader: typeof readResult === 'function' });

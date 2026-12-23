@@ -244,6 +244,228 @@ test('direct preparation shows only plumbing presets and never substitutes a dif
   assert.doesNotMatch(unsupported, /name="proof"|value="Cooling"|Start visit/);
 });
 
+test('the five test schedules and office preferences stay on the private discussion page only', () => {
+  const choices = { basePath: '/server/demo_direct_operator', discussTest: true, refreshOnly: true,
+    leadProof: 'form-one', assignment: 'unassigned', request: null };
+  const html = render('request', choices);
+  const box = html.match(/<details class="trial card"[\s\S]*?<\/details>/)[0];
+  const modes = [...box.matchAll(/name="trial-window" value="([A-Za-z]+)"/g)].map(found => found[1]);
+  assert.deepEqual(modes, ['AfterHoursOnly', 'NoAnswerOverflowOnly', 'AfterHoursAndOverflow', 'AlwaysOn', 'CustomHours']);
+  assert.deepEqual([...box.matchAll(/name="trial-priority" value="([a-z_]+)"/g)].map(row => row[1]),
+    ['sylvara_first', 'team_first']);
+  assert.match(box, /answer first 24\/7.*take calls away from staff.*25-call limit quickly/);
+  assert.match(box, /office answers most calls, start with overflow/);
+  for (const key of ['trigger', 'onCallTrigger']) {
+    const menu = box.split('data-pick="' + key + '"')[1].split('</select>')[0];
+    assert.deepEqual([...menu.matchAll(/option value="([a-z_]*)"/g)].map(row => row[1]),
+      ['', 'no_answer', 'busy', 'either']);
+  }
+  assert.match(box, /data-same-role hidden[\s\S]*data-pick="distinct" type="checkbox"/);
+  assert.match(box, /Verify two different people during setup, even if their titles differ/);
+  assert.match(box, /If they say no, correct the details and ask again\. Save only after a clear yes/);
+  assert.match(box, /saved only after an independent check confirms a match\.[\s\S]*If you can’t verify the save, say so/);
+  assert.doesNotMatch(box, /<form|<a |type="submit"|private-proof|form-one|href=|Pine|Alex|type="text"/);
+  for (const form of html.match(/<form[\s\S]*?<\/form>/g)) assert.doesNotMatch(form, /trial-window|data-pick/);
+  assert.equal(html.match(/<form[^>]+lead-continue"[\s\S]*?<\/form>/)[0],
+    '<form method="post" action="/server/demo_direct_operator/lead-continue"><input type="hidden" name="proof" value="form-one">\n'
+      + '          <button type="submit">Continue to Free-Test Request</button></form>');
+  assert.ok(html.indexOf('Stop visit') < html.indexOf('Plan the free test'));
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(row => row[1]);
+  assert.equal(scripts.length, 2);
+  const hash = createHash('sha256').update(scripts[1]).digest('base64');
+  assert.ok(tabletHeaders['Content-Security-Policy'].includes("'sha256-" + hash + "'"));
+  assert.doesNotMatch(scripts[1], /fetch\(|XMLHttp|storage|cookie|location\.|innerHTML|submit\(|sendBeacon|window\./i);
+  const linked = { ...choices, request: { ...request, callbackConfirmed: true, confirmedAt: now - 2000 },
+    assignment: 'linked', linkedUntil: now + 50000, delivery: { status: 'not_sent' } };
+  assert.match(render('request', linked), /Plan the free test/);
+  assert.match(render('request', { ...linked, delivery: { status: 'pending', aliasOnly: true,
+    sylvaraObservedAt: now - 1000 } }), /Plan the free test/);
+  for (const delivery of [null, { status: 'held', aliasCheckpointMissing: true }, { status: 'failed' },
+    { status: 'uncertain' }, { status: 'accepted' }, { status: 'pending', receivedAt: now + 1 },
+    { status: 'pending', aliasOnly: true, sylvaraObservedAt: now - 3000 }]) {
+    assert.doesNotMatch(render('request', { ...linked, delivery }), /Plan the free test/);
+  }
+  for (const page of ['operations', 'display', 'sample', 'prepare']) {
+    assert.doesNotMatch(render(page, linked), /data-walkthrough|Plan the free test|trial-window|trial-fallback/);
+  }
+  for (const patch of [{ discussTest: undefined }, { refreshOnly: false }, { visit: null },
+    { now: linked.linkedUntil }, { request: null }, ...['declined', 'held', 'no_consent', 'waiting',
+      'end_reported', 'outcome_review'].map(assignment => ({ assignment }))]) {
+    assert.doesNotMatch(render('request', { ...linked, ...patch }), /data-walkthrough|Plan the free test|trial-window/);
+  }
+});
+
+function discussion() {
+  const html = render('request', { discussTest: true, refreshOnly: true, assignment: 'unassigned', request: null });
+  const root = new EventTarget();
+  const reset = new EventTarget();
+  const sameRole = {};
+  const opening = { value: 'Next opening' };
+  const fields = { owner: {}, backup: {}, due: { options: [opening] },
+    trigger: {}, ring: {}, onCallTrigger: {}, onCallRing: {},
+    distinct: { type: 'checkbox' }, notify: { type: 'checkbox' },
+    start: new EventTarget(), end: new EventTarget() };
+  const mode = { type: 'radio', value: 'AfterHoursOnly', nextElementSibling: { textContent: 'After hours' }, dataset: {} };
+  const priority = { type: 'radio' };
+  const friday = { type: 'checkbox', value: 'Fri' };
+  const voicemail = { type: 'radio', value: 'voicemail', dataset: {} };
+  const view = { title: {}, answer: {}, priority: {}, team: {}, office: {}, alternative: {}, check: {} };
+  root.querySelectorAll = selector => {
+    if (selector === '[data-custom] input:checked') return friday.checked ? [friday] : [];
+    if (selector === 'input[name="trial-priority"]') return [priority];
+    return [...Object.values(fields), mode, voicemail, priority, friday];
+  };
+  const controls = { '[data-reset]': reset, '[data-same-role]': sameRole, '[data-delay]': {}, '[data-custom]': {},
+    '[data-priority]': {}, '[data-all-hours]': {}, '[data-timer="ring"]': {}, '[data-timer="onCallRing"]': {},
+    '[data-on-call]': {}, '[data-prompt]': {},
+    'input[value="voicemail"]': voicemail };
+  root.querySelector = selector => {
+    if (selector === 'input[name="trial-fallback"]:checked') return voicemail.checked ? voicemail : null;
+    if (selector === 'input[name="trial-window"]:checked') return mode.checked ? mode : null;
+    if (selector === 'input[name="trial-priority"]:checked') return priority.checked ? priority : null;
+    if (Object.hasOwn(controls, selector)) return controls[selector];
+    return (selector.startsWith('[data-pick') ? fields : view)[selector.split('"')[1]];
+  };
+  runInNewContext(html.split('<script>').at(-1).split('</script>')[0], {
+    document: { querySelector: () => root },
+  }, { timeout: 1000 });
+  const draw = () => root.dispatchEvent(new Event('change'));
+  function choose(radio, value) {
+    radio.value = value;
+    radio.checked = true;
+    draw();
+  }
+  return { draw, choose, mode, priority, friday, fields, view, sameRole, voicemail, reset, opening, controls };
+}
+
+test('live discussion updates time pickers before blur and requires separate people when roles match', () => {
+  const { draw, choose, mode, priority, friday, fields, view, sameRole, voicemail, reset } = discussion();
+  assert.ok(sameRole.hidden && fields.notify.checked && voicemail.checked);
+  mode.checked = true;
+  fields.owner.value = fields.backup.value = 'Dispatcher';
+  fields.due.value = 'Next opening';
+  draw();
+  assert.equal(sameRole.hidden, false);
+  assert.match(view.check.textContent, /separate backup/);
+  fields.distinct.checked = true;
+  draw();
+  assert.match(view.office.textContent, /Backup · Another dispatcher/);
+  assert.match(view.office.textContent, /right away if/);
+
+  choose(mode, 'CustomHours');
+  choose(priority, 'sylvara_first');
+  friday.checked = true;
+  fields.start.value = '19:00';
+  draw();
+  assert.match(view.check.textContent, /distinct start/);
+  fields.end.value = '07:00';
+  fields.end.dispatchEvent(new Event('input'));
+  assert.match(view.answer.textContent, /Fri · 19:00 to 07:00 the following day/);
+  fields.start.value = '06:00';
+  fields.start.dispatchEvent(new Event('input'));
+  assert.match(view.answer.textContent, /Fri · 06:00 to 07:00 local time/);
+  assert.doesNotMatch(view.check.textContent, /Still to discuss/);
+  fields.backup.value = 'Owner';
+  draw();
+  assert.ok(sameRole.hidden && !fields.distinct.checked);
+  assert.match(view.office.textContent, /Backup · Owner/);
+  fields.owner.value = 'Owner';
+  draw();
+  assert.match(view.check.textContent, /separate backup/);
+  fields.distinct.checked = true;
+  reset.dispatchEvent(new Event('click'));
+  assert.ok(sameRole.hidden && !fields.distinct.checked);
+  assert.equal(fields.owner.value, '');
+  assert.equal(fields.backup.value, '');
+});
+
+test('nine proposals keep daytime and on-call conditions and timers independent', () => {
+  for (const [schedule, first, office, onCall] of [
+    ['AfterHoursOnly', 'sylvara_first', false, false],
+    ['AfterHoursOnly', 'team_first', false, true],
+    ['NoAnswerOverflowOnly', null, true, false],
+    ['AfterHoursAndOverflow', 'sylvara_first', true, false],
+    ['AfterHoursAndOverflow', 'team_first', true, true],
+    ['AlwaysOn', 'sylvara_first', false, false],
+    ['AlwaysOn', 'team_first', true, false],
+    ['CustomHours', 'sylvara_first', false, false],
+    ['CustomHours', 'team_first', true, false],
+  ]) {
+    const { draw, choose, mode, priority, friday, fields, view, controls, opening } = discussion();
+    choose(mode, schedule);
+    assert.equal(controls['[data-priority]'].hidden, !first);
+    assert.equal(controls['[data-all-hours]'].hidden, schedule !== 'AlwaysOn');
+    if (first) {
+      assert.match(view.check.textContent, /who answers/);
+      choose(priority, first);
+    }
+    assert.equal(controls['[data-delay]'].hidden, !office);
+    assert.equal(controls['[data-on-call]'].hidden, !onCall);
+    assert.equal(opening.disabled, office || onCall);
+    fields.owner.value = 'Dispatcher';
+    fields.backup.value = 'Owner';
+    fields.due.value = 'Within 30 staffed minutes';
+    if (schedule === 'CustomHours') {
+      friday.checked = true;
+      fields.start.value = '19:00';
+      fields.end.value = '07:00';
+    }
+    if (office) fields.trigger.value = 'no_answer';
+    if (onCall) fields.onCallTrigger.value = 'either';
+    draw();
+    if (office || onCall) assert.match(view.check.textContent, /ring time/);
+    if (office) fields.ring.value = '15 seconds';
+    if (onCall) fields.onCallRing.value = '25 seconds';
+    draw();
+    assert.doesNotMatch(view.check.textContent, /Still to discuss/);
+    assert.equal(view.answer.textContent.includes('15 seconds'), office);
+    assert.equal(view.answer.textContent.includes('25 seconds'), onCall);
+    assert.equal(view.answer.textContent.includes('verified busy signal'), onCall);
+    assert.equal(view.answer.textContent.includes('Sylvara answers first'), first === 'sylvara_first');
+    assert.match(view.office.textContent, /within 30 staffed minutes/);
+  }
+});
+
+test('a busy signal needs no timer and a schedule switch drops stale choices', () => {
+  const { draw, choose, mode, priority, friday, fields, view, controls, opening } = discussion();
+  choose(mode, 'CustomHours');
+  choose(priority, 'sylvara_first');
+  fields.due.value = 'Next opening';
+  friday.checked = true;
+  fields.start.value = '18:00';
+  fields.end.value = '22:00';
+  choose(priority, 'team_first');
+  assert.equal(fields.due.value, '');
+  assert.ok(opening.disabled);
+  fields.trigger.value = 'either';
+  fields.ring.value = '20 seconds';
+  draw();
+  assert.match(view.answer.textContent, /busy signal or after 20 seconds/);
+  fields.trigger.value = 'busy';
+  draw();
+  assert.match(view.answer.textContent, /only on a verified busy signal/);
+  assert.ok(controls['[data-timer="ring"]'].hidden);
+  assert.equal(fields.ring.value, '');
+  choose(mode, 'AfterHoursAndOverflow');
+  assert.ok(!priority.checked && !friday.checked);
+  for (const key of ['start', 'end', 'trigger', 'ring']) assert.equal(fields[key].value, '');
+  assert.match(view.check.textContent, /who answers after closing.*staff overflow condition/);
+  choose(priority, 'team_first');
+  fields.trigger.value = 'busy';
+  fields.onCallTrigger.value = 'no_answer';
+  fields.onCallRing.value = '30 seconds';
+  draw();
+  assert.match(view.answer.textContent, /busy signal.*on-call team.*30 seconds/);
+  choose(priority, 'sylvara_first');
+  assert.equal(fields.trigger.value, 'busy');
+  assert.equal(fields.onCallTrigger.value, '');
+  assert.equal(fields.onCallRing.value, '');
+  assert.doesNotMatch(view.answer.textContent, /on-call team|30 seconds/);
+  choose(mode, 'AfterHoursOnly');
+  assert.ok(!opening.disabled && !priority.checked);
+  assert.equal(fields.trigger.value, '');
+});
+
 test('display only exposes projected request fields and expires without navigating to another visit', () => {
   const html = render('display', { request: { ...request, rawEvent: 'arbitrary provider evidence' },
     delivery: { status: 'not_sent', officeRef: 'private reference' }, notice: 'private notice' });
@@ -1222,6 +1444,14 @@ test('the presentable sample separates four calls from two requests and one conf
   assert.match(sample, /Mon<\/strong>.*Water heater leak\s*<small>Called back/);
   assert.match(sample, /Fri<\/strong>.*Clogged drain\s*<small>Callback pending/);
   assert.match(sample, /No jobs or revenue have been confirmed/);
+  const comparison = sample.split('<summary>What if the same homeowner calls twice?</summary>')[1];
+  assert.match(comparison, /Separate fictional example[\s\S]*One clogged drain, two calls/);
+  assert.deepEqual([...comparison.matchAll(/<dt>([^<]+)<\/dt>/g)].map(item => item[1]),
+    ['After hours', 'Daytime overflow', 'After hours + overflow', 'Around the clock', 'Custom hours']);
+  assert.match(comparison, /Two connected calls, one verified missed ring and one request/);
+  assert.match(comparison, /Neither call proves the office missed a ring/);
+  assert.match(comparison, /An inbox alert does not prove anyone called back or booked/);
+  assert.equal(render('sample', {}), sample);
 });
 
 test('a separate office check control appears only on an active Operations receipt', () => {
