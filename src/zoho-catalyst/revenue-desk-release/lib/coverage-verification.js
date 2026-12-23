@@ -84,10 +84,16 @@ function stagedWindow(sample, probe, setup) {
 // later return to normal service after a real stop. That needs a separate
 // observation of the original recipient and the next call's outcome.
 function verifiedLineChecks(plan, setup, call, capacity) {
+  return verifiedStagingChecks(plan, setup, call?.receivedAt, capacity, [call?.callRef]);
+}
+
+// Check the actual rehearsals at the proposed start without inventing an
+// incoming call. Repeat the same checks for the specific window on pickup.
+function verifiedStagingChecks(plan, setup, at, capacity, reserved) {
   try {
     const { line, probes, stagedAt, restoredAt, afterHoursCheckAt } = setup;
     if (![stagedAt, restoredAt, afterHoursCheckAt].every(time) || !Number.isSafeInteger(capacity) || capacity < 1
-      || restoredAt > call.receivedAt
+      || !time(at) || restoredAt > at
       || !exact(line, ['source', 'ownerVerified', 'routeRef', 'mainRef', 'numberRef', 'answering',
         'safeRecipient', 'urgentRecipient', 'restoredRecipient', 'stopVerified', 'voicemailPrecedence'])
       || line.source !== 'independent_readback' || line.ownerVerified !== true || line.routeRef !== plan.routeRef
@@ -95,7 +101,7 @@ function verifiedLineChecks(plan, setup, call, capacity) {
       || line.safeRecipient !== plan.answering.safeRef || line.urgentRecipient !== plan.answering.urgentRef
       || line.restoredRecipient !== plan.answering.restoreRef || line.stopVerified !== true
       || line.voicemailPrecedence !== 'verified' || !isDeepStrictEqual(line.answering, plan.answering)) return false;
-    const seen = new Set([call.callRef]);
+    const seen = new Set(reserved);
     const samples = [];
     for (const sample of records(probes, 6)) {
       const probe = exact(sample, ['trace', 'clock']) ? sample.trace : sample;
@@ -115,11 +121,11 @@ function verifiedLineChecks(plan, setup, call, capacity) {
       samples.push({ result: unchanged ? 'outside_window' : result, outcome: probe.staff, at: windowAt });
     }
     return plan.coverageMode === 'CustomHours'
-      ? customChecks(plan, samples.sort((a, b) => a.at - b.at), call.receivedAt)
-      : regularChecks(plan, samples, call.receivedAt);
+      ? customChecks(plan, samples.sort((a, b) => a.at - b.at), at)
+      : regularChecks(plan, samples, at);
   } catch {
     return false;
   }
 }
 
-module.exports = { validTrace, verifiedLineChecks };
+module.exports = { validTrace, verifiedLineChecks, verifiedStagingChecks };

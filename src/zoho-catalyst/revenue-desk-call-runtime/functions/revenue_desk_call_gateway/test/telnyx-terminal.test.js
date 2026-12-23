@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow, opaqueKeys } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
-const { createPilotConnections } = require('../lib/pilot-connections');
+const { createPilotConnections, createAssistedPilotConnections, assistedPilotScope,
+  assistedAdmissionDigest, assistedReservation } =
+  require('../lib/pilot-connections');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
 const { officeReferences } = require('../lib/telnyx-office');
 const { takeOfficeDraft, dispatchOfficeDraft } = require('../lib/telnyx-terminal');
@@ -3357,36 +3359,42 @@ function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired =
 
 // Synthetic reader outputs only. This uses a different scope, key space and
 // receipts from the signed carrier fixture. It defines no Twilio wire format.
-function syntheticDirectPilot() {
+function syntheticDirectPilot(binding = null) {
   const { store, clock, config } = runtimeFixture();
   const table = config.tables.EVENT_RECEIPT_TABLE;
-  const scope = id('synthetic Twilio and Live pilot');
+  const scope = binding ? assistedPilotScope(binding) : id('synthetic Twilio and Live pilot');
+  const prefix = binding ? 'assisted_v3_' : 'fixture_';
   const iso = at => new Date(at).toISOString();
-  const deployment = { deploymentId: 'synthetic_direct', row: { ROWID: '1' }, activation: { scope },
+  const deployment = binding ? { deploymentId: binding.deploymentId, row: { ROWID: '1' },
+    activation: structuredClone(binding), coverageMode: binding.coverageMode, actualStartAt: iso(binding.startedAt),
+    expiresAt: iso(binding.startedAt + 168 * 3600000), callLimit: 25, countedCallKeys: [], stoppedAt: null }
+    : { deploymentId: 'synthetic_direct', row: { ROWID: '1' }, activation: { scope },
     coverageMode: 'AfterHoursOnly', actualStartAt: iso(NOW), expiresAt: iso(NOW + 60000),
     callLimit: 25, countedCallKeys: [], stoppedAt: null };
   const seal = (kind, ...parts) => keyedDigest(config.eventSecret, 'synthetic/' + kind, [scope, ...parts]);
   const find = key => store.unique(table, 'EVENT_KEY', key);
   const receipt = (entry, kind, key, data, at) => ({
-    EVENT_KEY: key, RECEIPT_KIND: 'fixture_' + kind, DEPLOYMENT_ID: deployment.deploymentId,
+    EVENT_KEY: key, RECEIPT_KIND: prefix + kind, DEPLOYMENT_ID: deployment.deploymentId,
     CALL_KEY: entry.callKey, CORRELATION_ID: entry.correlationId, STATUS: 'Completed',
     EVENT_DATA_JSON: canonicalJson(data), PAYLOAD_FINGERPRINT: seal('evidence', canonicalJson(data)),
     RECEIVED_AT: at, PROCESSED_AT: at,
   });
-  const open = () => createPilotConnections({ scope, store, table, kind: 'fixture_connection',
-    admissionKind: 'fixture_admission', limit: 100, now: () => clock.value, keyFor: seal, seal, receipt, find,
+  const options = { scope, store, table, kind: prefix + 'connection',
+    admissionKind: prefix + 'admission', limit: 100, now: () => clock.value, keyFor: seal, seal, receipt, find,
     findTerminal: ({ admission }) => find(seal('terminal', admission.admissionRef)),
-    immutable: ({ ROWID, ...row }, expected) => assert.deepEqual(row, expected) });
+    immutable: ({ ROWID, ...row }, expected) => assert.deepEqual(row, expected) };
+  const open = () => binding ? createAssistedPilotConnections(options, binding) : createPilotConnections(options);
 
   async function admit(i) {
     const parent = seal('parent', i), child = seal('child', i), session = seal('live', i);
     const admission = { scope, admissionRef: seal('prior', i), sessionRef: seal('pair', parent, session),
       legRef: child, consentRef: seal('consent', i) };
-    const entry = { admission, admissionDigest: id(canonicalJson(admission)),
+    const entry = { admission, admissionDigest: binding ? assistedAdmissionDigest(binding, admission) : id(canonicalJson(admission)),
       callKey: 'call_' + parent, correlationId: seal('correlation', i) };
     const at = iso(clock.value);
-    const prior = receipt(entry, 'admission', admission.admissionRef,
-      { scope, admissionDigest: entry.admissionDigest, committedAt: at }, at);
+    const data = binding ? assistedReservation(entry, at, clock.value + 5000)
+      : { scope, admissionDigest: entry.admissionDigest, committedAt: at };
+    const prior = receipt(entry, 'admission', admission.admissionRef, data, at);
     const { row } = await store.insertUnique(table, 'EVENT_KEY', prior, ['PAYLOAD_FINGERPRINT']);
     const proof = owner => ({ committedAt: Date.parse(owner.PROCESSED_AT),
       admissionSeal: seal('committed', owner.ROWID, owner.PAYLOAD_FINGERPRINT) });
@@ -3404,8 +3412,125 @@ function syntheticDirectPilot() {
       observeConnection, readHold: async () => null, maxAgeMs: 5000 };
     return { entry, media, readers, confirm: (changes = {}) => open().confirm(entry, { ...readers, ...changes }) };
   }
-  return { open, admit, deployment, clock, store };
+  return { open, admit, deployment, clock, store, options };
 }
+
+function assistedBinding(coverageMode = 'AlwaysOn') {
+  return { version: 'assisted_callback_test_v3', source: 'synthetic',
+    scope: { companyId: 'example', locationId: 'shop', environment: 'development', profile: 'free_test' },
+    journeyRef: id('journey'), dealRef: id('deal'), mainRef: id('main'), deploymentId: 'assisted_demo',
+    routeRef: id('reviewed-' + coverageMode), activationRef: id('active-' + coverageMode),
+    coverageMode, startedAt: NOW };
+}
+
+test('a witnessed late pickup counts but cannot confirm handling or close the assisted test', async () => {
+  const f = syntheticDirectPilot(assistedBinding());
+  const call = await f.admit(1);
+  f.clock.value = call.media.connectedAt = NOW + 5000;
+  assert.equal(await call.confirm(), null);
+  assert.equal(await call.confirm(), null);
+  const ledger = await f.open().read(f.deployment);
+  assert.equal(ledger.connected, 1);
+  assert.equal(ledger.rows.length, 1);
+  f.clock.value++;
+  f.deployment.stoppedAt = new Date(f.clock.value).toISOString();
+  await assert.rejects(f.open().read(f.deployment, undefined, f.clock.value), { code: 'PILOT_CONNECTION_HELD' });
+});
+
+test('five separate assisted schedules require their own activation and original connection owner', async () => {
+  for (const mode of ['AfterHoursOnly', 'NoAnswerOverflowOnly', 'AfterHoursAndOverflow', 'AlwaysOn', 'CustomHours']) {
+    const binding = assistedBinding(mode);
+    const f = syntheticDirectPilot(binding);
+    const call = await f.admit(1);
+    assert.ok(await call.confirm(), mode);
+    assert.ok(await call.confirm());
+    assert.equal((await f.open().read(f.deployment)).connected, 1);
+    const revised = { ...binding, routeRef: id('new priority'), activationRef: id('new activation') };
+    const changed = createAssistedPilotConnections(f.options, revised);
+    assert.equal((await changed.read({ ...f.deployment, activation: revised })).connected, 1);
+    assert.equal(await changed.confirm(call.entry, call.readers), null);
+    const forged = { ...call.entry, admissionDigest: assistedAdmissionDigest(revised, call.entry.admission) };
+    await assert.rejects(changed.confirm(forged, { ...call.readers,
+      approvedDeployment: async () => ({ ...f.deployment, activation: revised }),
+      observeConnection: async () => ({ ...await call.readers.observeConnection(), admissionDigest: forged.admissionDigest }),
+    }), { code: 'PILOT_CONNECTION_HELD' });
+  }
+});
+
+test('a legacy scope, owner swap or altered window cannot qualify as a new assisted pilot', async () => {
+  const binding = assistedBinding();
+  const f = syntheticDirectPilot(binding);
+  const call = await f.admit(1);
+  const held = { code: 'PILOT_CONNECTION_HELD' };
+  for (const patch of [{ version: 'previous' }, { source: 'provider' }, { coverageMode: 'Other' },
+    { scope: { ...binding.scope, environment: 'production' } }, { scope: { ...binding.scope, profile: 'launch_v1' } },
+    { scope: { ...binding.scope, companyId: 'another' } }, { scope: { ...binding.scope, locationId: 'another' } },
+    { journeyRef: id('other') }, { dealRef: id('other') }, { mainRef: id('other') },
+    { deploymentId: 'replacement' }, { startedAt: NOW + 1 }, { production: false }]) {
+    assert.throws(() => createAssistedPilotConnections(f.options, { ...binding, ...patch }), held);
+  }
+  assert.throws(() => createAssistedPilotConnections(syntheticDirectPilot().options, binding), held);
+  assert.throws(() => createPilotConnections(f.options), held);
+  const ledger = f.open();
+  for (const patch of [{ callLimit: 26 }, { coverageMode: 'AfterHoursOnly' }, { deploymentId: 'other' },
+    { actualStartAt: new Date(NOW - 1).toISOString() }, { expiresAt: new Date(NOW + 60000).toISOString() },
+    { activation: { ...binding, activationRef: id('other') } }, { activation: { ...binding, routeRef: id('other') } }]) {
+    const replaced = { ...f.deployment, ...patch };
+    await assert.rejects(ledger.read(replaced), held);
+    for (const when of [1, 2]) {
+      let reads = 0;
+      assert.equal(await call.confirm({ approvedDeployment: async () => ++reads === when ? replaced : f.deployment }), null);
+    }
+  }
+  await assert.rejects(ledger.read(f.deployment, []), held);
+  assert.equal((await ledger.read(f.deployment)).connected, 0);
+  const legacy = syntheticDirectPilot();
+  legacy.deployment.coverageMode = 'AlwaysOn';
+  assert.equal(await (await legacy.admit(1)).confirm(), null);
+});
+
+test('a change to the approved admission or a missing committed owner cannot create a connection', async () => {
+  const f = syntheticDirectPilot(assistedBinding());
+  const call = await f.admit(1);
+  const original = call.entry.admission;
+  call.entry.admission = { ...original, consentRef: id('other') };
+  assert.equal(await call.confirm(), null);
+  call.entry.admission = original;
+  const proof = await call.readers.original();
+  f.store.rows.set(f.options.table, []);
+  await assert.rejects(call.confirm({ original: async () => proof }), { code: 'PILOT_CONNECTION_HELD' });
+  await assert.rejects(f.open().disconnect(call.entry, proof, { connectedAt: null, conversationRef: null }, []),
+    { code: 'PILOT_CONNECTION_HELD' });
+  assert.equal((await f.open().read(f.deployment)).rows.length, 0);
+});
+
+test('assisted connections retain the first durable cutoff and only accept earlier in-flight media', async () => {
+  const f = syntheticDirectPilot(assistedBinding('NoAnswerOverflowOnly'));
+  for (let i = 1; i <= 24; i++) assert.ok(await (await f.admit(i)).confirm());
+  const last = await f.admit(25), inFlight = await f.admit(26), late = await f.admit(27);
+  const cutoff = ++f.clock.value;
+  assert.ok(await last.confirm());
+  f.clock.value++;
+  assert.ok(await inFlight.confirm());
+  late.media.connectedAt = f.clock.value;
+  assert.equal(await late.confirm(), null);
+  assert.ok(await last.confirm());
+  const after = await f.open().read(f.deployment);
+  assert.equal(after.connected, 26);
+  assert.equal(after.reachedAt, cutoff);
+  assert.equal(after.lateStart, false);
+  assert.deepEqual(f.deployment.countedCallKeys, []);
+});
+
+test('a manual Stop tie and the exact original seven-day instant both bar assisted media', async () => {
+  const f = syntheticDirectPilot(assistedBinding('CustomHours'));
+  const call = await f.admit(1);
+  const stopped = { RECEIVED_AT: new Date(call.media.connectedAt).toISOString() };
+  assert.equal(await call.confirm({ readHold: async () => stopped }), null);
+  f.clock.value = call.media.connectedAt = Date.parse(f.deployment.expiresAt);
+  assert.equal(await call.confirm(), null);
+  assert.equal((await f.open().read(f.deployment)).connected, 0);
+});
 
 test('pilot connection checks the synthetic Twilio parent, child, Live session and original approval', async () => {
   const { admit, open, deployment, clock } = syntheticDirectPilot();

@@ -88,6 +88,77 @@ timestamp, a sample label or a simulated provider cannot qualify a route.
    The host must obtain permission, claim each effect once and reconcile
    before acting. These checks cannot dial, deliver or authorize a call.
 
+**Original activation and settlement.** In Development, keep one assisted
+test under the same company, location and journey across every shift.
+Re-enter confirmed choices separately from the private walkthrough.
+[Compare the intake](lib/pilot-intake.js) against independent evidence
+of creation, signature and signer permission. Match both verified people,
+all destinations, the priority and timeout choices, local hours and the
+approved start interval. Require an explicit acknowledgment before a test
+answers first around the clock. Never copy a saved preference or treat an
+existing form as approval of this new scope.
+
+Use [reviewPilotActivation](lib/pilot-activation.js) to match the signed scope,
+independent signature check, inactive rehearsal, restoration, approval and
+separate activation to the actual line readback. Check the underlying
+inactive probes, the terminal destinations and a fresh staffed callback
+path before activation. An approval reference alone cannot verify them.
+Keep the rehearsal calls separate from the first returned call after Stop.
+Read the first activation
+independently, including when there are no connected calls. Neither a
+second configuration nor reopening the page can reset the clock.
+
+Bind [createPilotAdmission](lib/pilot-admission.js) to that review. Check
+the original destination and caller choice using fresh, restricted readers.
+The trusted host must condition the claim on the same permission, route,
+consent, Stop state, full count and exclusive expiry using its own clock.
+Reserve each consent, session and leg for that call only. Recheck at
+pickup. Enforce the earlier of the returned `pickupBefore` and any new
+restriction even if a different rule takes over on the same line.
+Count a witnessed late pickup for reconciliation and withhold the review.
+Do not substitute an in-process lock. After an uncertain write, reconcile
+the original claim without starting media. Keep disconnected admissions
+for reconciliation without counting them as connected conversations.
+
+After each save, check [the private queue](lib/pilot-closeout.js)
+with `reviewPilotQueue`. Supply a current snapshot and a separate scoped
+assignment reader. Reconcile the office and permission again before use.
+Show the named office contact and backup only to the authorized operator.
+Inspect `attention` immediately after a daytime overflow, even while the
+test is open. If the review is missing, reconcile the original office record
+manually. Leave customer callbacks with the office.
+
+Both the current queue and closure need one original assignment per issue,
+including an existing visit or a corrected classification. Match the first
+call, source record, approved owner, backup and deadline to the signed
+schedule. Verify the first saved time and staffed hours separately. A repeat
+cannot extend the deadline. Verify every intermediate assignment and claim.
+A recorded swap may put the approved backup first.
+
+Check when the office queue became available separately from any optional
+private alert. A visible queue does not prove someone acted. A confirmed
+save does not prove the approved inbox received an alert. Keep missing
+and failed deliveries visible. Confirm that storage was independently
+verified before the alert was submitted. Delivery time alone cannot show
+that sequence. Flag a delayed handoff during a staffed shift even if
+the callback clock carries past closing. Investigate failed or unknown
+handoffs. Never resend an alert to test whether the first one arrived.
+
+Use [reviewPilotCloseout](lib/pilot-closeout.js) only after admission has
+closed. Reconcile every physical winner and terminal event against the
+original partition. Match the full set of keys with a separately observed
+inventory at closure. An empty page alone cannot establish no activity.
+Check the first subsequent recipient and recheck
+restoration, pending effects, office history and the same report audience.
+Hold any discrepancy for manual review. No delivery, appointment or paid
+conversion follows from this read. To rehearse from this directory, run
+`node --test test/pilot-intake.test.js test/pilot-activation.test.js test/pilot-admission.test.js test/pilot-closeout.test.js`.
+Inspect the repeat, the unsettled leg, the earlier Stop, an overrun and
+the altered recipient. Try a late Friday overflow call, an approved swap,
+a changed owner and a failed alert. Reconcile missing receipts with the
+office, preserve original assignments and verify the approved route before
+resuming. Retain these records on rollback.
+
 Keep new schedules off until their signed intake, carrier, admission and
 reporting adapters are installed and verified independently.
 
