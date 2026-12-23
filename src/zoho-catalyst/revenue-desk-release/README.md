@@ -446,6 +446,39 @@ pass from a consistent projection. Keep all actual receipts private.
 
 ### Offline invoice and posting comparison
 
+Before comparing a Launch period, verify the [original entry and paid
+agreement](lib/launch-agreement.js). In the synthetic ledger use a distinct
+reference per qualification or completed Results Review within the same
+organization. Both paths need their own paid acceptance, setup decision and
+verified start. A different location, Deal or origin cannot take over an
+entry by reusing its reference. Keep historical receipts on the original
+revision. Older receipts lack a separate entry reference for comparison
+across locations. Their existing agreements can replay, but any new setup
+requires independent reconciliation first.
+
+For a conversion, run `reviewPilotConversion` in
+[pilot closeout](lib/pilot-closeout.js) with the original office snapshot,
+approved audience, closure readers, paid location and a separate meeting
+reader. Confirm the meeting was attended after settlement and the actual
+return call on the restored line. Match its Deal, signed test, location,
+recipient and office revision twice. Keep the returned `reviewedTest` in
+the private synthetic agreement snapshot. Keep it out of the office report.
+Any changed CRM completion or review time, active test, failed restoration
+or missing attendance keeps the conversion on hold. Direct-paid entry has
+its own qualification and must omit that test record.
+
+Run `node --test test/pilot-conversion.test.js` to follow an example through
+the restored line and a separate paid acceptance. A report or a meeting
+alone cannot allocate setup. If the decision is uncertain, retain the
+original records, check the authoritative sources and leave service off.
+
+Run `node --test test/launch-agreement.test.js` from this directory. Reuse
+one fictional Results Review for a second location and verify that the
+second acceptance stays on hold without using a setup allowance. Recheck
+the first agreement and its next period. Do not edit history or issue a
+new reference to get past a mismatch. This exercise cannot establish
+whether an actual review took place or activate paid service.
+
 [Invoice review](lib/noncharging-invoice-review.js) compares normalized
 synthetic evidence for one settled, recurring voice month in Development
 and Billing TEST. A match leaves invoice review pending. There are no
