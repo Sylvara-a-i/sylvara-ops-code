@@ -83,4 +83,14 @@ function decideCoverage(plan, evidence, nowMs) {
   return traceHandling(plan, call, route.verifiedConcurrency, nowMs);
 }
 
-module.exports = { reviewSchedule, inWindow, reviewCoverage, decideCoverage };
+// Check the original admission, not today's hours. A route decision alone
+// cannot establish that the accepted call owned this paid operation.
+function matchesPaidAdmission(plan, admission, call, activeSince) {
+  return exact(admission, ['callId', 'status', 'admittedAtMs', 'evidence'])
+    && admission.callId === call.callId && admission.status === 'admitted'
+    && instant(activeSince) && instant(admission.admittedAtMs) && admission.admittedAtMs <= call.connectedAtMs
+    && admission.evidence?.callRef === call.callRef && admission.evidence?.route?.activeSince >= activeSince
+    && decideCoverage(plan, admission.evidence, admission.admittedAtMs).disposition === 'admission_required';
+}
+
+module.exports = { reviewSchedule, inWindow, reviewCoverage, decideCoverage, matchesPaidAdmission };

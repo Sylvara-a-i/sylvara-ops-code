@@ -7,9 +7,10 @@ const { keyedDigest } = require('../../revenue-desk-call-runtime/functions/reven
 const { exact, records } = require('./carrier-evidence');
 const { check, id, time, snapshot, schedule, activePaidService, eligibleCall, restriction } = require('./launch-appointment-policy');
 const { isVerifiedSetup, currentSetupExpiry } = require('./launch-setup');
-const { decideCoverage } = require('./launch-coverage');
+const { matchesPaidAdmission } = require('./launch-coverage');
 
 const verified = new WeakMap();
+const calendarOnly = new WeakMap();
 const readers = ['readPaid', 'readReview', 'readCall', 'readClaim', 'readSelection', 'readAvailability',
   'readAppointment', 'readJob'];
 const operations = [...readers, 'insertClaim', 'reserve', 'saveJob'];
@@ -24,6 +25,19 @@ const isVerifiedBooking = value => verified.has(value);
 function isInstalledBooking(value, source) {
   const route = verified.get(value);
   return !!route && source?.lineRef === route.mainRef && source.scheduleRef === route.routeRef;
+}
+
+// This reference is for the authorized office to investigate. It cannot
+// substitute for a linked CRM update, a confirmed visit or permission to retry.
+function isInstalledCalendarOnly(value, source) {
+  const route = calendarOnly.get(value);
+  return !!route && source?.lineRef === route.mainRef && source.scheduleRef === route.routeRef;
+}
+
+// Receivers compare this commitment with their own current intake under
+// the write lock. Neither the claim nor the calendar needs the raw intake.
+function reviewReference(keySecret, operationKey, review) {
+  return keyedDigest(keySecret, 'launch-appointment-review/1', [operationKey, JSON.stringify(snapshot(review))]);
 }
 
 /**
@@ -129,7 +143,8 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       // system. Require the receiver to enforce this exclusive deadline on
       // the conditional write, including claims and the final job update.
       function write(name, command) {
-        return invoke(name, snapshot({ ...identity, ...command, notAfterMs: Math.min(validUntil, deadline) }));
+        return invoke(name, snapshot({ ...identity, ...command, expectedReviewRef,
+          notAfterMs: Math.min(validUntil, deadline) }));
       }
 
       // The reader gets lookup keys only. A write receipt, supplied expected
@@ -172,16 +187,20 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       if (blocked) return result(blocked === 'safety_escalation' ? blocked
         : blocked === 'activation_unverified' ? 'held' : 'office_review', blocked);
       intent = review.intent;
+      const expectedReviewRef = reviewReference(keySecret, operationKey, review);
       const { subject, serviceCode, revision, sourceRevision, contactRef, issueRef, callId } = review;
       const { customerId, propertyId, jobId, crmRecordId, crmVersion } = subject;
       const job = { customerId, propertyId, jobId, crmRecordId, serviceCode, intent, issueRef };
       const jobKey = { jobId };
-      const openJob = async () => same(await read('readJob', jobKey),
-        { ...job, version: crmVersion, status: 'open', booking: null });
-      const fresh = async () => {
+      const originalJob = { ...job, version: crmVersion, status: 'open', booking: null };
+      const openJob = async () => same(await read('readJob', jobKey), originalJob);
+      const currentReview = async () => {
         const latest = await read('readReview');
         failure = restriction(latest, calendar.policy) ?? 'review_changed';
         check(same(latest, review));
+      };
+      const fresh = async () => {
+        await currentReview();
         check(await paidEvidence() === service);
         await location();
       };
@@ -194,15 +213,8 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         failure = 'call_unverified';
         check(eligibleCall(row, callId, activeSince, current(), mode === 'reconcile'));
         if (setup === undefined) return row;
-        // Coverage is evaluated at the original admission. Current hours
-        // cannot legitimize a daytime call that lasted past closing. A
-        // routing decision by itself is still insufficient to prove entry.
         failure = 'admission_unverified';
-        check(exact(admission, ['callId', 'status', 'admittedAtMs', 'evidence'])
-          && admission.callId === callId && admission.status === 'admitted'
-          && time(admission.admittedAtMs) && admission.admittedAtMs <= row.connectedAtMs
-          && admission.evidence.callRef === row.callRef && admission.evidence.route.activeSince >= activeSince
-          && decideCoverage(setup.coverage, admission.evidence, admission.admittedAtMs).disposition === 'admission_required');
+        check(matchesPaidAdmission(setup.coverage, admission, row, activeSince));
         return { ...row, admission };
       }
 
@@ -262,6 +274,18 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
           booking: { ...visit(slot, consent), appointmentId: visitId, intake: review.intake } };
       }
 
+      // Keep caller ownership, choice and contact checks after the record
+      // comparisons. A transfer or hang-up can happen during either read.
+      // Admission was checked before the pair and is historical.
+      async function finalCallerCheck(consent) {
+        await currentSelection(consent);
+        const { admission, ...original } = sourceCall;
+        const latest = await read('readCall');
+        failure = 'call_unverified';
+        check(same(latest, original));
+        await currentReview();
+      }
+
       async function confirm(slot, consent, expectedId = null) {
         // Hold the reference locally until both calendar reads around the CRM
         // observation agree. A changed ID or cancellation cannot leave behind
@@ -270,20 +294,38 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         const visitId = await appointment(slot, consent, expectedId);
         const saved = await read('readJob', jobKey);
         failure = 'crm_unverified';
-        check(id(saved?.version) && saved.version !== crmVersion
+        // Only the original, independently observed, still-open job can
+        // establish a calendar-only exception. An unavailable or edited
+        // record, conflicting link or different company remains unproven.
+        const unlinked = mode === 'reconcile' && setup !== undefined && same(saved, originalJob);
+        check(unlinked || (id(saved?.version) && saved.version !== crmVersion
           && same(saved, { ...job, ...patch(slot, consent, visitId), version: saved.version,
-            lastChange: { operationKey, previousVersion: crmVersion } }));
-        await appointment(slot, consent, visitId);
+            lastChange: { operationKey, previousVersion: crmVersion } })));
         await fresh();
-        await currentSelection(consent);
         await currentCall();
+        // Staff may have edited either record during those checks. Require
+        // the same CRM revision (even for the original open job), then the
+        // same scheduled visit, within the original confirmation deadline.
+        // Native confirmation still needs a coherent conditional read across
+        // both systems to exclude simultaneous edits between observations.
+        const latest = await read('readJob', jobKey);
+        failure = 'crm_unverified';
+        check(same(latest, saved));
+        await appointment(slot, consent, visitId);
+        await finalCallerCheck(consent);
         const observedAt = current();
+        const source = { sourceRevision, contactRef, issueRef, serviceCode, callId,
+          selectedAtMs: consent.selectedAtMs, observedAt, validUntil };
+        if (unlinked) {
+          const pending = result('reconcile', 'crm_unverified', { ...source, calendarOnlyRef: visitId });
+          calendarOnly.set(pending, setup.coverage);
+          return pending;
+        }
         appointmentId = visitId;
         // The office must join these opaque source references and service
         // identity. A logical request key alone survives contact corrections.
-        const booked = result('booked', 'verified_pair', { crmRecordId, crmVerified: true,
-          sourceRevision, contactRef, issueRef, serviceCode, slotId: slot.slotId, startMs: slot.startMs,
-          callId, selectedAtMs: consent.selectedAtMs, endMs: slot.endMs, observedAt, validUntil });
+        const booked = result('booked', 'verified_pair', { ...source, crmRecordId, crmVerified: true,
+          slotId: slot.slotId, startMs: slot.startMs, endMs: slot.endMs });
         verified.set(booked, setup?.coverage);
         return booked;
       }
@@ -311,6 +353,7 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         validUntil = Math.min(validUntil, slot.fromMs);
         await fresh();
         await currentCall();
+        await currentReview();
         const issued = current();
         return result('offered', 'selection_required', { slotId: slot.slotId,
           startMs: slot.startMs, endMs: slot.endMs, timeZone: calendar.policy.timeZone,
@@ -363,7 +406,10 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       const saved = await write('saveJob', { job, expectedVersion: crmVersion,
         patch: patch(slot, consent, reservedId) });
       if (saved !== true) {
-        appointmentId = await appointment(slot, consent, reservedId);
+        await currentCall();
+        const visitId = await appointment(slot, consent, reservedId);
+        await finalCallerCheck(consent);
+        appointmentId = visitId;
         return result('reconcile', 'crm_conflict');
       }
       return await confirm(slot, consent, reservedId);
@@ -378,4 +424,5 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
     reconcile: input => execute('reconcile', input) });
 }
 
-module.exports = { createLaunchAppointment, createPairingExercise, isVerifiedBooking, isInstalledBooking };
+module.exports = { createLaunchAppointment, createPairingExercise, isVerifiedBooking, isInstalledBooking,
+  isInstalledCalendarOnly, reviewReference };

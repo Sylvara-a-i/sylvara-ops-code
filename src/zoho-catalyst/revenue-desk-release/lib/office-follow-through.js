@@ -331,7 +331,7 @@ function project(requests, at) {
       check(!operations.has(r.bookingOperationKey));
       operations.add(r.bookingOperationKey);
     }
-    const visit = r.appointmentRef ?? r.priorAppointmentRef;
+    const visit = r.appointmentRef ?? r.priorAppointmentRef ?? r.calendarOnlyRef;
     if (visit) {
       check(!appointments.has(visit));
       appointments.add(visit);
@@ -367,21 +367,25 @@ function project(requests, at) {
 }
 
 function attachBookings(requests, calls, scope, rows, since, observedAt, source) {
-  const { isVerifiedBooking, isInstalledBooking } = require('./launch-appointment');
+  const { isVerifiedBooking, isInstalledBooking, isInstalledCalendarOnly } = require('./launch-appointment');
   const byCall = new Map(calls.map(call => [call.callId, call]));
   const seen = new Set();
   let expires = Infinity;
   for (const row of list(rows)) {
     const r = requests.get(row.logicalRequestId);
-    check(isVerifiedBooking(row) && isInstalledBooking(row, source) && scopeKeys.every(key => scope[key] === row[key])
+    const unlinked = isInstalledCalendarOnly(row, source);
+    check((unlinked || (isVerifiedBooking(row) && isInstalledBooking(row, source)))
+      && scopeKeys.every(key => scope[key] === row[key])
       && r && r.bookingOperationKey === row.operationKey && r.ownerId === row.ownerId
       && r.issueRef === row.issueRef && r.reason === row.serviceCode && r.intent === row.intent
       && r.sourceRevision === row.sourceRevision
       && r.contactStatus === 'confirmed' && r.contactRef === row.contactRef
-      && r.backupOwnerId === row.backupOwnerId && id(row.appointmentId) && !seen.has(row.operationKey)
+      && r.backupOwnerId === row.backupOwnerId && !seen.has(row.operationKey)
+      && (unlinked ? id(row.calendarOnlyRef) && !r.priorAppointmentRef
+        : id(row.appointmentId) && row.crmVerified && row.appointmentVerified)
       && (!r.priorAppointmentRef || (r.priorAppointmentRef === row.appointmentId
         && r.priorAppointmentCallId === row.callId))
-      && row.crmVerified && row.appointmentVerified && r.state === 'open'
+      && r.state === 'open'
       && time(row.observedAt) && time(row.validUntil) && since <= row.observedAt && row.observedAt <= observedAt);
     expires = Math.min(expires, row.validUntil);
     seen.add(row.operationKey);
@@ -392,6 +396,12 @@ function attachBookings(requests, calls, scope, rows, since, observedAt, source)
     if (call?.details?.requestId !== r.requestId || call.details.bookingOperationKey !== row.operationKey
         || !time(row.selectedAtMs) || row.selectedAtMs < call.connectedAt
         || row.selectedAtMs >= call.connectedAt + call.connectedMs || r.transferResult !== 'none') continue;
+    // An independently located calendar entry helps the dispatcher resolve
+    // an orphan. It cannot supply a CRM link, a time or a booked outcome.
+    if (unlinked) {
+      r.calendarOnlyRef = row.calendarOnlyRef;
+      continue;
+    }
     Object.assign(r, { saveStatus: 'verified', bookingStatus: 'verified_ai', state: 'booked',
       appointmentRef: row.appointmentId });
   }
