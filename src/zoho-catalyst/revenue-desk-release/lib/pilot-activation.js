@@ -158,10 +158,10 @@ function isPilotActivation(review, plan) {
   return isPilotSchedule(plan) && reviews.get(review)?.plan === plan;
 }
 
-function independentCallRef(review, callRef) {
+function independentEventRef(review, eventRef) {
   const stored = reviews.get(review);
-  return Boolean(stored && reference(callRef) && !stored.reserved.has(callRef));
+  return Boolean(stored && reference(eventRef) && !stored.reserved.has(eventRef));
 }
 
 module.exports = { reviewPilotActivation, isPilotActivation, pilotDeploymentId, stagedFingerprint, activeFingerprint,
-  rehearsalReference, independentCallRef };
+  rehearsalReference, independentEventRef };

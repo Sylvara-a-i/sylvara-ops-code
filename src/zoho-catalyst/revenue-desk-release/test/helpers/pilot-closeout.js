@@ -49,7 +49,16 @@ function run(input = proposal()) {
   const { source } = desk;
   Object.assign(source, { startAt: start, lineRef: mainRef, scheduleRef: routeRef, calls: [] });
   const connections = [];
+  const handoffs = [];
   let original = null;
+
+  function recordHandoff(callId, sourceEvidenceId, requestId, firstSavedAt, staffedThrough, dueAt) {
+    const inbox = followUp.inboxRef ? { inboxRef: followUp.inboxRef, receiptRef: ref(3000 + handoffs.length),
+      outcome: 'delivered', saveVerifiedAt: firstSavedAt, submittedAt: firstSavedAt + 1, at: firstSavedAt + 2 } : null;
+    handoffs.push({ source: 'independent_assignment_readback', routeRef, activationRef,
+      assignmentRef: ref(2000 + handoffs.length), requestId, callId, sourceEvidenceId,
+      ownerId, backupOwnerId, firstSavedAt, staffedThrough, dueAt, visibleAt: firstSavedAt, inbox });
+  }
 
   async function admit(index, localHour, kind) {
     const { callRef, offer } = f.arrival(index, localHour, kind);
@@ -79,14 +88,19 @@ function run(input = proposal()) {
       const match = f.connections().find(c => c.callRef === callRef);
       const item = { admittedAt, offer, admissionDigest, ...match, connectedMs: 45000 };
       const extra = {};
+      const savedAt = connectedAt + item.connectedMs - 2000;
+      const { staffedThrough } = offer.followUp;
       if (category === 'service_request') {
         original = capture(plan, item, original);
         Object.assign(extra, { dueAt: original.dueAt, contactRef: ref(71), sourceRevision: ref(72) });
       } else if (category === 'existing_job') {
         Object.assign(extra, { requestId: 'update', issueRef: 'current-job', jobRef: 'visit-one',
-          reason: 'arrival_question', dueAt: connectedAt + hour });
+          reason: 'arrival_question', dueAt: pilotCallbackDue(plan, savedAt, staffedThrough) });
       }
       const call = desk.call('call-' + connections.length, category, extra, { connectedAt });
+      if (call.details && !handoffs.some(row => row.requestId === call.details.requestId)) {
+        recordHandoff(call.callId, call.evidenceId, call.details.requestId, savedAt, staffedThrough, call.details.dueAt);
+      }
       source.calls.push(call);
       const identity = { callId: call.callId, sourceEvidenceId: call.evidenceId };
       connections.push({ ...item, ...identity });
@@ -126,7 +140,7 @@ function run(input = proposal()) {
     const audience = { scope, periodId, reportRef, officeVersion, signedRef, activationRef,
       access: 'approved', permissionRef: ref(801) };
     const admissionRefs = f.rows('admission').map(row => row.EVENT_KEY).sort();
-    const closure = { deployment, restoration: 'verified', history, manualStop, admissionRefs };
+    const closure = { deployment, restoration: 'verified', history, manualStop, admissionRefs, handoffs: structuredClone(handoffs) };
     const refresh = row => structuredClone({ ...row, source: 'independent_readback',
       observedAt: now(), validUntil: now() + 5000 });
     const readers = { plan, activation, options, readAudience: async () => refresh(audience),
@@ -134,7 +148,7 @@ function run(input = proposal()) {
     const review = (changes = {}) => reviewPilotCloseout(office, { ...readers, ...changes });
     return { f, desk, office, history, audience, closure, readers, review };
   }
-  return { f, desk, admit, settle, finish };
+  return { f, desk, admit, settle, finish, recordHandoff, handoffs };
 }
 
 async function drain(input) {

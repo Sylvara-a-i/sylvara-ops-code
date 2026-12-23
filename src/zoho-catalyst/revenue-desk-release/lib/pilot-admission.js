@@ -1,7 +1,7 @@
 'use strict';
 
 const { isDeepStrictEqual: same } = require('node:util');
-const { isPilotActivation, rehearsalReference, independentCallRef } = require('./pilot-activation');
+const { isPilotActivation, rehearsalReference, independentEventRef } = require('./pilot-activation');
 const { decidePilotCoverage } = require('./pilot-coverage');
 const { sameHandling } = require('./coverage-rules');
 const { exact, records, reference } = require('./carrier-evidence');
@@ -116,7 +116,7 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
           check(!signal.aborted && time(at) && time(last) && at >= last && at < deadline);
           return (last = at);
         }
-        check(independentCallRef(activation, callRef));
+        check(independentEventRef(activation, callRef));
         clock();
         const lookup = Object.freeze({ binding, callRef });
         const current = async () => {

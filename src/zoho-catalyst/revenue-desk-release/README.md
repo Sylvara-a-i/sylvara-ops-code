@@ -120,6 +120,30 @@ Do not substitute an in-process lock. After an uncertain write, reconcile
 the original claim without starting media. Keep disconnected admissions
 for reconciliation without counting them as connected conversations.
 
+After each save, check [the private queue](lib/pilot-closeout.js)
+with `reviewPilotQueue`. Supply a current snapshot and a separate scoped
+assignment reader. Reconcile the office and permission again before use.
+Show the named office contact and backup only to the authorized operator.
+Inspect `attention` immediately after a daytime overflow, even while the
+test is open. If the review is missing, reconcile the original office record
+manually. Leave customer callbacks with the office.
+
+Both the current queue and closure need one original assignment per issue,
+including an existing visit or a corrected classification. Match the first
+call, source record, approved owner, backup and deadline to the signed
+schedule. Verify the first saved time and staffed hours separately. A repeat
+cannot extend the deadline. Verify every intermediate assignment and claim.
+A recorded swap may put the approved backup first.
+
+Check when the office queue became available separately from any optional
+private alert. A visible queue does not prove someone acted. A confirmed
+save does not prove the approved inbox received an alert. Keep missing
+and failed deliveries visible. Confirm that storage was independently
+verified before the alert was submitted. Delivery time alone cannot show
+that sequence. Flag a delayed handoff during a staffed shift even if
+the callback clock carries past closing. Investigate failed or unknown
+handoffs. Never resend an alert to test whether the first one arrived.
+
 Use [reviewPilotCloseout](lib/pilot-closeout.js) only after admission has
 closed. Reconcile every physical winner and terminal event against the
 original partition. Match the full set of keys with a separately observed
@@ -130,7 +154,10 @@ Hold any discrepancy for manual review. No delivery, appointment or paid
 conversion follows from this read. To rehearse from this directory, run
 `node --test test/pilot-intake.test.js test/pilot-activation.test.js test/pilot-admission.test.js test/pilot-closeout.test.js`.
 Inspect the repeat, the unsettled leg, the earlier Stop, an overrun and
-the altered recipient. Preserve these records on rollback.
+the altered recipient. Try a late Friday overflow call, an approved swap,
+a changed owner and a failed alert. Reconcile missing receipts with the
+office, preserve original assignments and verify the approved route before
+resuming. Retain these records on rollback.
 
 Keep new schedules off until their signed intake, carrier, admission and
 reporting adapters are installed and verified independently.

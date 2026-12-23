@@ -112,10 +112,43 @@ function validateCalls(source, scope) {
   return calls.sort((a, b) => a.connectedAt - b.connectedAt || a.callId.localeCompare(b.callId));
 }
 
+// Keep the original assignment behind the same opaque audit events as
+// the office snapshot. Do not add staff details to report history or
+// change the version of an already reviewed record.
+const assignments = new WeakMap();
+
 function audit(row, action, at) {
-  return { evidenceId: row.evidenceId, source: row.source ?? 'call', actorId: row.actorId ?? null, action, at,
+  const event = { evidenceId: row.evidenceId, source: row.source ?? 'call', actorId: row.actorId ?? null, action, at,
     ...(row.reviewId ? { reviewId: row.reviewId } : {}),
     ...(row.appointmentRef ? { appointmentRef: row.appointmentRef } : {}) };
+  const record = action === 'assign' ? row : row.details;
+  if (record && row.scope.profile === 'free_test') {
+    const { ownerId, backupOwnerId, dueAt } = record;
+    assignments.set(event, { ownerId, backupOwnerId, dueAt });
+  }
+  return event;
+}
+
+function matchesPilotAssignment(request, pair, firstSavedAt, dueAt) {
+  const { ownerId, backupOwnerId } = pair;
+  let owner = ownerId, backup = backupOwnerId, deadline = dueAt, started = false;
+  for (const event of request.history) {
+    const step = assignments.get(event);
+    if (event.action === 'assign') {
+      if (!step || !started || event.at < firstSavedAt || step.dueAt < firstSavedAt || step.dueAt > deadline
+        || !(step.ownerId === ownerId && step.backupOwnerId === backupOwnerId
+          || step.ownerId === backupOwnerId && step.backupOwnerId === ownerId)) return false;
+      owner = step.ownerId;
+      backup = step.backupOwnerId;
+      deadline = step.dueAt;
+    } else if (event.action === 'claim') {
+      if (!started || event.at < firstSavedAt || ![owner, backup].includes(event.actorId)) return false;
+    } else if (step) {
+      if (step.ownerId !== owner || step.backupOwnerId !== backup || step.dueAt !== deadline) return false;
+      started = true;
+    }
+  }
+  return started && request.ownerId === owner && request.backupOwnerId === backup && request.dueAt === deadline;
 }
 
 // Corrections are independently approved office records. They never rewrite
@@ -513,5 +546,6 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
   return Object.freeze({ snapshot, isCurrent, actions });
 }
 
-module.exports = { classifyOfficeCall, createOfficeFollowThrough, isOfficeSnapshot: value => receipts.has(value),
+module.exports = { classifyOfficeCall, createOfficeFollowThrough, matchesPilotAssignment,
+  isOfficeSnapshot: value => receipts.has(value),
   isCurrentOfficeSnapshot: async value => receipts.has(value) && receipts.get(value)(value) };

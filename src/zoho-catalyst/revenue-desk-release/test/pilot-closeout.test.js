@@ -6,6 +6,7 @@ const guard = require('./helpers/offline-guard').installOfflineGuard();
 const { proposal, ref } = require('./helpers/pilot-coverage');
 const { pilotCallbackDue } = require('../lib/pilot-callback-clock');
 const { run, drain } = require('./helpers/pilot-closeout');
+const { reviewPilotQueue } = require('../lib/pilot-closeout');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
 
@@ -20,6 +21,7 @@ test('signed through restored: four conversations, one new request, no booking o
   assert.equal(report.totals.connectedMs, 180000);
   assert.equal(report.totals.eligibleRequests, 1);
   assert.equal(report.totals.openCallbacks, 1);
+  assert.deepEqual(report.handoffs, { requests: 2, queueDelayed: 0, queueUnknown: 0, inboxFailed: 0, inboxUnknown: 0 });
   assert.equal(report.totals.existingJobCalls, 1);
   assert.equal(report.totals.repeatCalls, 1);
   assert.equal(report.totals.flaggedCalls, 1);
@@ -154,9 +156,12 @@ test('an office correction and restored spam decision preserve the original call
   desk.adjust({ action: 'correct_contact', requestId: ref(70), contactRef: ref(83) });
   const saved = flow.f.clock.value;
   const dueAt = pilotCallbackDue(flow.f.plan, saved, saved + 86400000);
-  desk.adjust({ action: 'reclassify', category: 'service_request', callId: 'call-3',
+  const restored = desk.adjust({ action: 'reclassify', category: 'service_request', callId: 'call-3',
     details: desk.call('call-3', 'service_request', { requestId: 'restored', issueRef: 'different-issue', dueAt }).details });
   assert.equal(await first.review(), null);
+  assert.equal(await (await flow.finish()).review(), null);
+  flow.recordHandoff('call-3', restored.evidenceId, 'restored', saved, saved + 86400000, dueAt);
+  flow.f.clock.value += 5;
   const corrected = await flow.finish();
   const result = await corrected.review();
   assert.equal(result.totals.connectedMs, before.totals.connectedMs);
@@ -169,6 +174,203 @@ test('an office correction and restored spam decision preserve the original call
   assert.deepEqual(old.history.map(event => event.action), ['service_request', 'service_request', 'correct_contact']);
   assert.deepEqual(corrected.office.calls[3].history.map(row => row.action), ['likely_spam', 'service_request']);
   assert.equal(JSON.stringify(result).includes(ref(83)), false);
+});
+
+test('flag the original office task immediately during a staffed test and keep the private alert separate', async () => {
+  const flow = run();
+  const { f, desk, handoffs } = flow;
+  const { plan, readers: { activation, options: { now } } } = f;
+  await flow.settle(await flow.admit(1, 106, 'missed'), 'service_request');
+  f.clock.value += 60000;
+  const office = await desk.snapshot();
+  assert.equal(f.deployment.stoppedAt, null);
+  const permission = { source: 'independent_readback', scope: plan.scope, access: 'approved',
+    signedRef: activation.signedRef, activationRef: activation.binding.activationRef, permissionRef: ref(950),
+    handoffs, periodId: office.periodId, officeVersion: office.version };
+  const fresh = async () => structuredClone({ ...permission, observedAt: now(), validUntil: now() + 5000 });
+  const review = (readAssignments = fresh, view = office) =>
+    reviewPilotQueue(view, { plan, activation, readAssignments, now });
+  const first = await review();
+  assert.equal(first.handoffs.requests, 1);
+  assert.deepEqual(first.attention, []);
+  assert.equal(first.deliveryEnabled, false);
+  const [row] = handoffs;
+  row.visibleAt = null;
+  row.inbox.outcome = 'failed';
+  const pending = await review();
+  const { requestId, ownerId, backupOwnerId, dueAt } = office.callbacks[0];
+  assert.deepEqual(pending.attention, [{ requestId, ownerId, backupOwnerId, dueAt, flags: ['queueUnknown', 'inboxFailed'] }]);
+  assert.equal(pending.liveAuthority, false);
+  assert.equal(JSON.stringify(pending).includes(plan.followUp.inboxRef), false);
+  assert.equal(await review(fresh, { ...office }), null);
+  for (const change of [{ access: 'withdrawn' }, { officeVersion: ref(958) }, { activationRef: ref(959) },
+    { scope: { ...plan.scope, locationId: 'other' } }, { handoffs: [] }, { validUntil: now() }]) {
+    let reads = 0;
+    assert.equal(await review(async () => ({ ...await fresh(), ...(reads++ ? change : {}) })), null);
+    assert.equal(reads, 2);
+  }
+  assert.equal(await review(async () => { throw new Error('offline'); }), null);
+  assert.equal(await review(async () => ({ ...await fresh(), permissionRef: plan.followUp.inboxRef })), null);
+  // A late network reply cannot make a future receipt true at observation.
+  row.visibleAt = now() + 1;
+  assert.equal(await review(async () => {
+    const result = await fresh();
+    f.clock.value += 5;
+    return result;
+  }), null);
+  row.visibleAt = null;
+  desk.source.calls[0].details.dueAt++;
+  assert.equal(await review(), null);
+  assert.equal(f.deployment.stoppedAt, null);
+  assert.equal(f.runtime.mailAccesses, 0);
+});
+
+test('a valid office view cannot change the signed owner, backup or original due time', async () => {
+  for (const change of ['ownerId', 'backupOwnerId', 'tomorrow', 'earlier']) {
+    const flow = run();
+    await flow.settle(await flow.admit(1, 106, 'missed'), 'service_request');
+    const details = flow.desk.source.calls[0].details;
+    if (change === 'tomorrow') details.dueAt += 86400000;
+    else if (change === 'earlier') details.dueAt--;
+    else details[change] = 'different-person';
+    const { office, review } = await flow.finish();
+    assert.equal(office.callbacks.length, 1);
+    assert.equal(await review(), null);
+  }
+});
+
+test('a repeat retains one assigned request and only the approved pair can exchange responsibility', async () => {
+  for (const approved of [true, false]) {
+    const flow = run();
+    await flow.settle(await flow.admit(1, 91, 'direct'), 'service_request');
+    await flow.settle(await flow.admit(2, 92, 'direct'), 'service_request');
+    const { ownerId, backupOwnerId, dueAt } = flow.desk.source.calls[0].details;
+    flow.f.clock.value += 60000;
+    flow.desk.adjust({ action: 'assign', ownerId: approved ? backupOwnerId : 'unapproved',
+      backupOwnerId: ownerId, dueAt: dueAt - 1 });
+    const { office, review } = await flow.finish();
+    assert.equal(office.callbacks.length, 1);
+    const summary = await review();
+    if (approved) assert.equal(summary.handoffs.requests, 1);
+    else assert.equal(summary, null);
+  }
+});
+
+test('first save, request and private alert need separate matching evidence from this activation', async () => {
+  const { closure, review } = await drain();
+  const original = structuredClone(closure.handoffs);
+  for (const change of [
+    rows => { rows.pop(); }, rows => { rows[0] = { ...rows[1] }; },
+    ([a]) => { a.ownerId = 'another'; }, ([a]) => { a.firstSavedAt = 1; },
+    ([a]) => { a.dueAt++; }, ([a]) => { a.routeRef = ref(806); },
+    ([a]) => { a.activationRef = ref(809); }, ([a]) => { a.sourceEvidenceId = 'another'; },
+    ([a]) => { a.callId = 'call-1'; }, ([a]) => { a.visibleAt--; },
+    ([a]) => { a.inbox.at = a.firstSavedAt; }, ([a]) => { a.inbox.inboxRef = ref(808); },
+    ([a]) => { a.inbox.saveVerifiedAt--; }, ([a]) => { a.inbox.submittedAt--; },
+    ([a]) => { a.inbox.submittedAt = a.inbox.at + 1; },
+    ([a, b]) => { a.inbox.receiptRef = b.inbox.receiptRef; },
+    ([a, b]) => { b.assignmentRef = a.assignmentRef; },
+    ([a]) => { a.inbox.receiptRef = a.inbox.inboxRef; },
+    ([a]) => { a.assignmentRef = a.activationRef; },
+    ([a]) => { a.assignmentRef = closure.history.returnCheck.callRef; },
+    ([a]) => { a.inbox.receiptRef = closure.history.connections[0].callRef; },
+  ]) {
+    closure.handoffs = structuredClone(original);
+    change(closure.handoffs);
+    assert.equal(await review(), null);
+  }
+  closure.handoffs = original;
+  assert.ok(await review());
+});
+
+test('returning to the signed pair cannot hide an earlier unapproved assignment or claim', async () => {
+  for (const change of ['original', 'temporary', 'claimed', 'later_repeat']) {
+    const flow = run();
+    await flow.settle(await flow.admit(1, 106, 'missed'), 'service_request');
+    const details = flow.desk.source.calls[0].details;
+    const { ownerId, backupOwnerId, dueAt } = details;
+    if (change === 'original') details.backupOwnerId = 'other';
+    else if (change === 'later_repeat') {
+      await flow.settle(await flow.admit(2, 106.5, 'missed'), 'service_request');
+      flow.desk.source.calls[1].details.dueAt++;
+    } else {
+      flow.f.clock.value += 60000;
+      flow.desk.adjust({ action: 'assign', ownerId, backupOwnerId: 'other', dueAt });
+      if (change === 'claimed') flow.desk.adjust({ action: 'claim', actorId: 'other' });
+    }
+    flow.f.clock.value += 60000;
+    flow.desk.adjust({ action: 'assign', ownerId, backupOwnerId, dueAt });
+    const { office, review } = await flow.finish();
+    assert.equal(office.callbacks[0].backupOwnerId, backupOwnerId);
+    assert.equal(office.callbacks[0].dueAt, dueAt);
+    assert.equal(await review(), null);
+  }
+});
+
+test('a shifted save and deadline cannot disguise a missed daytime handoff', async () => {
+  const flow = run();
+  await flow.settle(await flow.admit(1, 106, 'missed'), 'service_request');
+  const later = 2 * 3600000;
+  flow.desk.source.calls[0].details.dueAt += later;
+  const { closure, review } = await flow.finish();
+  const [row] = closure.handoffs;
+  for (const key of ['firstSavedAt', 'visibleAt', 'dueAt']) row[key] += later;
+  for (const key of ['saveVerifiedAt', 'submittedAt', 'at']) row.inbox[key] += later;
+  assert.equal(await review(), null);
+});
+
+test('Friday overflow needs same-shift receipt even if staffed minutes extend across the weekend', async () => {
+  const flow = run();
+  await flow.settle(await flow.admit(1, 113 - 2 / 60, 'missed'), 'service_request');
+  const { closure, review } = await flow.finish();
+  const [row] = closure.handoffs;
+  const closing = flow.f.start + 113 * 3600000;
+  assert.ok(row.firstSavedAt < closing && row.dueAt > closing);
+  row.visibleAt = closing - 1;
+  assert.equal((await review()).handoffs.queueDelayed, 0);
+  row.visibleAt = closing;
+  row.inbox.outcome = 'failed';
+  const late = await review();
+  assert.equal(late.handoffs.queueDelayed, 1);
+  assert.equal(late.handoffs.inboxFailed, 1);
+  assert.equal(late.recommendation, 'gather_more_evidence');
+  assert.equal(late.totals.openCallbacks, 1);
+  assert.equal(late.deliveryEnabled, false);
+  row.visibleAt = null;
+  row.inbox = null;
+  const missing = await review();
+  assert.equal(missing.handoffs.queueUnknown, 1);
+  assert.equal(missing.handoffs.inboxUnknown, 1);
+  assert.equal(JSON.stringify(missing).includes(row.assignmentRef), false);
+});
+
+test('the same office evidence supports one direct alternative without a second destination', async () => {
+  for (const fallback of ['human', 'voicemail']) {
+    const input = proposal();
+    input.followUp.fallback = fallback;
+    input.followUp[fallback === 'human' ? 'voicemailRef' : 'humanRef'] = null;
+    const { review } = await drain(input);
+    assert.equal((await review()).handoffs.requests, 2);
+  }
+});
+
+test('a shop with no private inbox cannot report an alert and a changed receipt holds review', async () => {
+  const input = proposal();
+  input.followUp.inboxRef = null;
+  const { review, closure, readers } = await drain(input);
+  assert.equal((await review()).handoffs.inboxUnknown, 0);
+  const [row] = closure.handoffs;
+  row.inbox = { inboxRef: ref(780), receiptRef: ref(781), outcome: 'delivered', saveVerifiedAt: row.firstSavedAt,
+    submittedAt: row.firstSavedAt + 1, at: row.firstSavedAt + 2 };
+  assert.equal(await review(), null);
+  row.inbox = null;
+  let count = 0;
+  const readClosure = async (...args) => {
+    if (++count === 2) row.visibleAt = null;
+    return readers.readClosure(...args);
+  };
+  assert.equal(await review({ readClosure }), null);
+  assert.equal(count, 2);
 });
 
 test('a changed audience, stop, rehearsal, physical owner or terminal cannot release stale results', async () => {

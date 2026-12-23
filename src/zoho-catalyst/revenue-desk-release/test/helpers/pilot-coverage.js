@@ -98,11 +98,15 @@ function trial(mode, localHour, kind, key = ref(7), input = proposal(mode)) {
       routing: 'active', stoppedAt: null },
     followUp: { ...fresh, source: 'independent_readback', ownerId, backupOwnerId, deadline,
       staffedThrough: now + 7 * 24 * hour,
-      inboxRef, channel: 'office_and_email', emailPolicy: 'confirmed_save_only',
-      paths: [{ kind: 'human', when: 'fallback', path: [numberRef, humanRef], testedAt: start - 44 * hour,
-        terminal: 'answered', forwarding: 'none' },
-      { kind: 'voicemail', when: 'human_unavailable', path: [numberRef, voicemailRef],
-        testedAt: start - 43 * hour, terminal: 'voicemail', forwarding: 'none' }] },
+      inboxRef, channel: inboxRef ? 'office_and_email' : 'office',
+      emailPolicy: inboxRef ? 'confirmed_save_only' : 'disabled',
+      paths: [
+        ...(humanRef ? [{ kind: 'human', when: 'fallback', path: [numberRef, humanRef],
+          testedAt: start - 44 * hour, terminal: 'answered', forwarding: 'none' }] : []),
+        ...(voicemailRef ? [{ kind: 'voicemail', when: humanRef ? 'human_unavailable' : 'fallback',
+          path: [numberRef, voicemailRef], testedAt: start - 43 * hour,
+          terminal: 'voicemail', forwarding: 'none' }] : []),
+      ] },
   };
   return { now, start, plan, call, evidence, decide: () => decidePilotCoverage(plan, evidence, now) };
 }

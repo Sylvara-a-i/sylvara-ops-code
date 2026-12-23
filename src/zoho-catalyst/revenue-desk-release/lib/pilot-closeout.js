@@ -1,9 +1,11 @@
 'use strict';
 
 const { isDeepStrictEqual: same } = require('node:util');
-const { isPilotActivation, independentCallRef } = require('./pilot-activation');
+const { isPilotActivation, independentEventRef } = require('./pilot-activation');
 const { checkedApproval } = require('./pilot-admission');
-const { isOfficeSnapshot, isCurrentOfficeSnapshot } = require('./office-follow-through');
+const { pilotCallbackDue } = require('./pilot-callback-clock');
+const { inWindow } = require('./coverage-rules');
+const { isOfficeSnapshot, isCurrentOfficeSnapshot, matchesPilotAssignment } = require('./office-follow-through');
 const { exact, reference, records } = require('./carrier-evidence');
 const { reviewPilotTraffic } = require('./pilot-results-review');
 const { bounded } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
@@ -25,7 +27,7 @@ async function matchTerminal(options, ledger, activation, history, row, known, p
   const { binding } = activation;
   const callKey = row.CALL_KEY;
   const callRef = callKey.slice(5);
-  check(independentCallRef(activation, callRef) && history.returnCheck.callRef !== callRef);
+  check(independentEventRef(activation, callRef) && history.returnCheck.callRef !== callRef);
   const admissionRef = seal('admission', binding.deploymentId, callRef);
   const owner = await find(admissionRef);
   const { admissionDigest, admissionSeal, connectedAt, conversationRef, recordedAt } = JSON.parse(row.EVENT_DATA_JSON);
@@ -72,7 +74,7 @@ async function matchTerminal(options, ledger, activation, history, row, known, p
 
 async function matchedLedger(options, ledger, activation, closure, clock) {
   const { history, deployment, manualStop } = closure;
-  check(independentCallRef(activation, history.returnCheck.callRef));
+  check(independentEventRef(activation, history.returnCheck.callRef));
   // An earlier customer or operator Stop wins even if the installation
   // still advertises permission or a webhook arrives at the former limit.
   if (manualStop !== null) {
@@ -111,55 +113,108 @@ async function matchedLedger(options, ledger, activation, closure, clock) {
   return { seen, stamps };
 }
 
-/**
- * A read-only Development Results Review. The trusted host supplies separate
- * closure and audience readers, never a send client. Recheck the original
- * partition after the office join to catch late settlement or revocation.
- */
-async function reviewPilotCloseout(office, { plan, activation, options, readClosure, readAudience, timeoutMs = 5000 }) {
+// A staffed review deadline can extend into the next shift. A daytime
+// request still needs to reach the office before this shift ends.
+function missedShift(schedule, start, receivedAt) {
+  if (!inWindow(schedule, start)) return false;
+  if (receivedAt - start >= 7 * 86400000) return true;
+  for (let at = start - start % 60000 + 60000; at <= receivedAt; at += 60000) {
+    if (!inWindow(schedule, at)) return true;
+  }
+  return false;
+}
+
+// An office projection can be internally consistent and still disagree
+// with the signed assignment. Match the first queue entry per issue,
+// independently of the editable office snapshot and later human claims.
+function reviewHandoffs(plan, office, activation, handoffs, observedAt, evidence) {
+  const { ownerId, backupOwnerId, inboxRef } = plan.followUp;
+  const { activationRef } = activation.binding;
+  const calls = new Map(office.calls.map(call => [call.callId, call]));
+  const pending = new Map(office.requests.map(r => [r.requestId, r]));
+  const attention = [];
+  for (const id of calls.keys()) evidence.add(id);
+  for (const r of pending.values()) {
+    evidence.add(r.requestId);
+    for (const event of r.history) evidence.add(event.evidenceId);
+  }
+  const summary = { requests: pending.size, queueDelayed: 0, queueUnknown: 0, inboxFailed: 0, inboxUnknown: 0 };
+  for (const row of records(handoffs, pending.size, pending.size)) {
+    const { requestId, callId, sourceEvidenceId, firstSavedAt, staffedThrough, dueAt, visibleAt, inbox } = row;
+    const r = pending.get(requestId);
+    const call = calls.get(callId);
+    const original = call?.history.find(event => event.action === r?.category);
+    check(r && pending.delete(requestId) && r.callIds[0] === callId && call.requestId === requestId
+      && original.evidenceId === sourceEvidenceId && independentEventRef(activation, row.assignmentRef)
+      && !evidence.has(row.assignmentRef) && same(row, { source: 'independent_assignment_readback',
+        assignmentRef: row.assignmentRef, routeRef: plan.routeRef, activationRef, requestId, callId, sourceEvidenceId,
+        ownerId, backupOwnerId, firstSavedAt, staffedThrough, dueAt, visibleAt, inbox })
+      && time(firstSavedAt) && original.at <= firstSavedAt && firstSavedAt <= observedAt
+      && time(dueAt) && dueAt === pilotCallbackDue(plan, firstSavedAt, staffedThrough));
+    evidence.add(row.assignmentRef);
+    // Only the original active call can supply a live save. A later
+    // reclassification is an approved office event with its own clock.
+    check((original.source === 'call' ? firstSavedAt <= call.connectedAt + call.connectedMs : firstSavedAt === original.at)
+      && matchesPilotAssignment(r, plan.followUp, firstSavedAt, dueAt));
+    const flags = [];
+    if (visibleAt === null) flags.push('queueUnknown');
+    else {
+      check(time(visibleAt) && firstSavedAt <= visibleAt && visibleAt <= observedAt);
+      if (visibleAt > r.dueAt || missedShift(plan.businessHours, original.at, visibleAt)) flags.push('queueDelayed');
+    }
+    if (!inboxRef) check(inbox === null);
+    else if (inbox === null) flags.push('inboxUnknown');
+    else {
+      // A later delivery timestamp alone cannot establish that the
+      // original alert waited for verified storage.
+      const { receiptRef, outcome, saveVerifiedAt, submittedAt, at } = inbox;
+      check(independentEventRef(activation, receiptRef) && !evidence.has(receiptRef) && ['delivered', 'failed'].includes(outcome)
+        && time(saveVerifiedAt) && time(submittedAt) && time(at)
+        && firstSavedAt <= saveVerifiedAt && saveVerifiedAt < submittedAt && submittedAt <= at && at <= observedAt
+        && same(inbox, { inboxRef, receiptRef, outcome, saveVerifiedAt, submittedAt, at }));
+      evidence.add(receiptRef);
+      if (outcome === 'failed') flags.push('inboxFailed');
+    }
+    for (const name of flags) summary[name]++;
+    if (flags.length) attention.push(Object.freeze({ requestId, ownerId: r.ownerId,
+      backupOwnerId: r.backupOwnerId, dueAt: r.dueAt, flags: Object.freeze(flags) }));
+  }
+  return { totals: Object.freeze(summary), attention: Object.freeze(attention) };
+}
+
+// Both reviews expire with the shortest permission or office read. Never
+// reuse the signed plan with a different location, line or start.
+async function readPilotOffice(office, plan, activation, now, timeoutMs, verify) {
   const controller = new AbortController();
   try {
     check(isOfficeSnapshot(office) && isPilotActivation(activation, plan)
-      && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000
-      && typeof readClosure === 'function' && typeof readAudience === 'function' && readClosure !== readAudience);
-    const { binding, signedRef, reportRef } = activation;
-    const ledger = createAssistedPilotConnections(options, binding);
+      && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
+    const { binding } = activation;
+    check(same(office.scope, plan.scope) && office.startAt === binding.startedAt
+      && office.lineRef === plan.mainRef && office.scheduleRef === plan.routeRef);
     const lookup = Object.freeze({ binding, periodId: office.periodId });
     const { signal } = controller;
-    let last = options.now();
+    let last = now();
     let deadline = Math.min(last + timeoutMs, office.validUntil);
     function clock() {
-      const t = options.now();
+      const t = now();
       check(!signal.aborted && time(t) && time(last) && last <= t && t < deadline);
       return (last = t);
+    }
+    function limit(until) {
+      check(time(until) && last < until);
+      deadline = Math.min(deadline, until);
     }
     async function read(reader) {
       const since = clock();
       const row = structuredClone(await reader(lookup, signal));
       const { observedAt, validUntil, ...value } = row;
-      check(row.source === 'independent_readback' && time(observedAt) && since <= observedAt
-        && observedAt <= clock() && time(validUntil) && last < validUntil);
-      deadline = Math.min(deadline, validUntil);
-      return value;
-    }
-    async function audience() {
-      const record = await read(readAudience);
-      check(reference(record.permissionRef) && same(record, { source: 'independent_readback',
-        access: 'approved', permissionRef: record.permissionRef, scope: plan.scope, reportRef, signedRef,
-        periodId: office.periodId, officeVersion: office.version, activationRef: binding.activationRef }));
-      return record;
+      check(row.source === 'independent_readback' && time(observedAt) && since <= observedAt && observedAt <= clock());
+      limit(validUntil);
+      return { value, observedAt };
     }
     return await bounded(async () => {
-      const approved = await audience();
-      const closure = await read(readClosure);
-      check(exact(closure, ['source', 'deployment', 'history', 'restoration', 'manualStop', 'admissionRefs'])
-        && closure.restoration === 'verified' && time(closure.history.validUntil));
-      deadline = Math.min(deadline, closure.history.validUntil);
-      const before = await matchedLedger(options, ledger, activation, closure, clock);
-      const result = await reviewPilotTraffic(office, plan, closure.history, clock);
-      check(same(closure, await read(readClosure))
-        && same(before, await matchedLedger(options, ledger, activation, closure, clock))
-        && await isCurrentOfficeSnapshot(office) && same(approved, await audience()));
+      const result = await verify({ read, clock, limit });
       clock();
       return Object.freeze({ ...result, liveAuthority: false, deliveryEnabled: false,
         bookingEnabled: false, billingEnabled: false });
@@ -168,4 +223,57 @@ async function reviewPilotCloseout(office, { plan, activation, options, readClos
   finally { controller.abort(); }
 }
 
-module.exports = { reviewPilotCloseout };
+// Check the office after each capture, without waiting for restoration.
+// This returns private follow-up references only. Do not resend an alert
+// on an uncertain receipt or expose these references in Results Review.
+function reviewPilotQueue(office, { plan, activation, readAssignments, now, timeoutMs = 5000 }) {
+  return readPilotOffice(office, plan, activation, now, timeoutMs, async ({ read }) => {
+    const { signedRef, binding: { activationRef } } = activation;
+    const { value: record, observedAt } = await read(readAssignments);
+    const { handoffs, permissionRef } = record;
+    check(independentEventRef(activation, permissionRef) && same(record, { source: 'independent_readback', access: 'approved',
+      scope: plan.scope, signedRef, activationRef, permissionRef, handoffs,
+      periodId: office.periodId, officeVersion: office.version }));
+    const { totals, attention } = reviewHandoffs(plan, office, activation, handoffs, observedAt, new Set([permissionRef]));
+    check(await isCurrentOfficeSnapshot(office) && same(record, (await read(readAssignments)).value));
+    return { handoffs: totals, attention };
+  });
+}
+
+/** A read-only Development Results Review. The independent closure and
+ * audience checks also cover a late settlement or withdrawn grant. */
+function reviewPilotCloseout(office, { plan, activation, options, readClosure, readAudience, timeoutMs = 5000 }) {
+  return readPilotOffice(office, plan, activation, () => options.now(), timeoutMs, async ({ read, clock, limit }) => {
+    check(typeof readClosure === 'function' && typeof readAudience === 'function' && readClosure !== readAudience);
+    const { binding, signedRef, reportRef } = activation;
+    const ledger = createAssistedPilotConnections(options, binding);
+    async function audience() {
+      const { value: record } = await read(readAudience);
+      check(independentEventRef(activation, record.permissionRef) && same(record, { source: 'independent_readback',
+        access: 'approved', permissionRef: record.permissionRef, scope: plan.scope, reportRef, signedRef,
+        periodId: office.periodId, officeVersion: office.version, activationRef: binding.activationRef }));
+      return record;
+    }
+    const approved = await audience();
+    const { value: closure, observedAt } = await read(readClosure);
+    check(exact(closure, ['source', 'deployment', 'history', 'restoration', 'manualStop', 'admissionRefs', 'handoffs'])
+      && closure.restoration === 'verified');
+    const { history } = closure;
+    check(history.observedAt <= observedAt);
+    limit(history.validUntil);
+    const before = await matchedLedger(options, ledger, activation, closure, clock);
+    const result = await reviewPilotTraffic(office, plan, history, clock);
+    const evidence = new Set([history.returnCheck.callRef, approved.permissionRef, ...closure.admissionRefs]);
+    for (const item of history.connections) {
+      for (const key of ['callRef', 'admissionDigest', 'conversationRef', 'sourceEvidenceId']) evidence.add(item[key]);
+    }
+    const { totals, attention } = reviewHandoffs(plan, office, activation, closure.handoffs, history.observedAt, evidence);
+    check(same(closure, (await read(readClosure)).value)
+      && same(before, await matchedLedger(options, ledger, activation, closure, clock))
+      && await isCurrentOfficeSnapshot(office) && same(approved, await audience()));
+    return { ...result, handoffs: totals,
+      recommendation: attention.length ? 'gather_more_evidence' : result.recommendation };
+  });
+}
+
+module.exports = { reviewPilotCloseout, reviewPilotQueue };
