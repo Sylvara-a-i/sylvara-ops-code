@@ -5,7 +5,7 @@ const { exact, records, reference } = require('./carrier-evidence');
 const { days, reviewLine } = require('./coverage-rules');
 
 const reviewed = new WeakSet();
-const version = 'assisted_callback_test_v2';
+const version = 'assisted_callback_test_v3';
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(value);
 const settings = ['ownerId', 'backupOwnerId', 'deadline', 'inboxRef', 'fallback', 'humanRef', 'voicemailRef'];
 
@@ -48,15 +48,17 @@ function customTestWeek(startDays, from, until) {
 // historical Form 2 receipt cannot be cast to a review or grant activation.
 function reviewPilotSchedule(input) {
   check(exact(input, ['scope', 'journeyRef', 'dealRef', 'setupRevision', 'coverageMode',
-    'businessHours', 'customHours', 'mainRef', 'numberRef', 'ringSeconds', 'followUp'])
+    'businessHours', 'customHours', 'mainRef', 'numberRef', 'answering', 'followUp'])
     && exact(input.scope, ['companyId', 'locationId', 'environment', 'profile']));
   const { companyId, locationId, environment, profile } = input.scope;
   const { journeyRef, dealRef, setupRevision } = input;
   check(id(companyId) && id(locationId) && environment === 'development' && profile === 'free_test'
     && [journeyRef, dealRef, setupRevision].every(reference) && new Set([journeyRef, dealRef, setupRevision]).size === 3);
-  const line = reviewLine(input, { splitOvernight: true });
+  const line = reviewLine(input);
   const scope = Object.freeze({ companyId, locationId, environment, profile });
   const followUp = reviewPilotFollowUp(input.followUp, line);
+  const { staff, onCall } = line.answering;
+  check(!(staff || onCall) || followUp.deadline !== 'next_opening');
   const proposal = { version, scope, journeyRef, dealRef, setupRevision, ...line, followUp };
   const routeRef = createHash('sha256').update(JSON.stringify(proposal)).digest('hex');
   const plan = Object.freeze({ ...proposal, routeRef });

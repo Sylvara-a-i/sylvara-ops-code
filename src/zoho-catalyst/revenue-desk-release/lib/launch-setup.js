@@ -25,6 +25,21 @@ function requireValid(condition) {
   if (!condition) throw new Error('Location setup requires review.');
 }
 
+function coverageLabel(route) {
+  if (!route.answering) {
+    const delay = route.ringSeconds ? ' after ' + route.ringSeconds + ' seconds' : '';
+    return labels[route.coverageMode] + delay;
+  }
+  const { staff, onCall } = route.answering;
+  const rule = value => {
+    if (!value) return 'Sylvara first';
+    if (value.condition === 'busy') return 'busy only';
+    return (value.condition === 'either' ? 'busy or ' : '') + 'no answer after ' + value.ringSeconds + 's';
+  };
+  if (route.coverageMode === 'AfterHoursAndOverflow') return 'Day · ' + rule(staff) + ' / Night · ' + rule(onCall);
+  return labels[route.coverageMode] + ' · ' + rule(staff || onCall);
+}
+
 function compile(source) {
   const site = snapshot(source);
   requireValid(exact(site, businessFields) && [site.ownerId, site.backupOwnerId, site.reportDestinationId,
@@ -44,16 +59,19 @@ function compile(source) {
   requireValid([transferHours.timeZone, calendar.timeZone].every(zone => zone === businessHours.timeZone));
   const presets = records(site.presets, 12);
   requireValid((site.customHours !== null) === presets.some(item => item.coverageMode === 'CustomHours'));
+  // Never mix earlier choices into a new location's signed menu.
+  requireValid(presets.every(preset => Object.hasOwn(preset, 'answering') === Object.hasOwn(presets[0], 'answering')));
   const coverage = (preset, ruleVersion) => reviewCoverage({ binding: site.binding,
     locationId: site.locationId, mainRef: site.mainRef, numberRef: site.numberRef, businessHours,
     customHours: preset.coverageMode === 'CustomHours' ? site.customHours : null,
-    coverageMode: preset.coverageMode, ringSeconds: preset.ringSeconds, ruleVersion });
+    coverageMode: preset.coverageMode, ruleVersion, ...(Object.hasOwn(preset, 'answering')
+      ? { answering: preset.answering } : { ringSeconds: preset.ringSeconds }) });
   const options = presets.map(preset => {
-    requireValid(exact(preset, ['coverageMode', 'ringSeconds', 'newCaller', 'existingCaller',
+    const rule = Object.hasOwn(preset, 'answering') ? 'answering' : 'ringSeconds';
+    requireValid(exact(preset, ['coverageMode', rule, 'newCaller', 'existingCaller',
       'callbackFallback', 'backupMinutes', 'allowRoutineBooking']) && preset.backupMinutes <= site.dueMinutes);
     const route = coverage(preset, site.templateVersion);
-    const delay = route.ringSeconds ? ' after ' + route.ringSeconds + ' seconds' : '';
-    return { hours: labels[route.coverageMode] + delay, area: site.serviceArea, services,
+    return { hours: coverageLabel(route), area: site.serviceArea, services,
       newCaller: preset.newCaller, existingCaller: preset.existingCaller,
       callbackFallback: preset.callbackFallback, backupMinutes: preset.backupMinutes,
       allowRoutineBooking: preset.allowRoutineBooking };

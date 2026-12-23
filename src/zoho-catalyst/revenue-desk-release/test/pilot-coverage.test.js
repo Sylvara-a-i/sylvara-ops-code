@@ -74,7 +74,9 @@ test('a new company, location, journey, revision, line, window, timer or destina
   const { scope, followUp } = proposal();
   for (const change of [{ scope: { ...scope, companyId: 'shop-B' } }, { scope: { ...scope, locationId: 'new' } },
     { journeyRef: ref(50) }, { dealRef: ref(50) }, { setupRevision: ref(50) }, { mainRef: ref(50) },
-    { numberRef: ref(50) }, { ringSeconds: 25 }, { coverageMode: 'NoAnswerOverflowOnly' },
+    { numberRef: ref(50) }, { answering: { ...proposal().answering,
+      staff: { ...proposal().answering.staff, ringSeconds: 25 } } },
+    { coverageMode: 'NoAnswerOverflowOnly', answering: proposal('NoAnswerOverflowOnly').answering },
     { followUp: { ...followUp, inboxRef: null } }, { followUp: { ...followUp, backupOwnerId: 'new' } }]) {
     const other = reviewPilotSchedule({ ...proposal(), ...change });
     assert.notEqual(other.routeRef, f.plan.routeRef);
@@ -227,9 +229,15 @@ test('Stop, both automatic boundaries, stale observations and failed backup chec
     assert.equal(decidePilotCoverage(f.plan, proof, f.now).disposition, 'hold');
   }
   f.evidence.route.connectedCalls = 24;
+  f.evidence.limit.connections = Array.from({ length: 24 }, (_, i) => ({
+    callRef: ref(i + 100), conversationRef: ref(i + 200), connectedAt: f.start + i, recordedAt: f.start + i + 1,
+  }));
   assert.equal(f.decide().disposition, 'admission_required');
   f.evidence.followUp.paths[1].path[1] = f.plan.mainRef;
   assert.equal(f.decide().reason, 'follow_up_unverified');
+  const closed = trial('AfterHoursOnly', 19, 'direct');
+  closed.evidence.followUp.staffedThrough = closed.now + 3600000;
+  assert.equal(closed.decide().reason, 'staffing_unverified');
   const near = trial('AlwaysOn', 168 - 25101 / 3600000, 'direct');
   assert.equal(near.now, near.start + 604800000 - 1);
   assert.equal(near.decide().disposition, 'admission_required');

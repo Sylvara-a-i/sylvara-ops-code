@@ -4,7 +4,8 @@ const { createHash } = require('node:crypto');
 const { snapshotBinding } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
 const { identifier } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/validation');
 const { exact, reference } = require('./carrier-evidence');
-const { reviewSchedule, inWindow, reviewLine, traceHandling, callFields } = require('./coverage-rules');
+const { reviewSchedule, inWindow, reviewLine, traceHandling, callShape } = require('./coverage-rules');
+const { verifiedLineChecks } = require('./coverage-verification');
 
 const reviewed = new WeakSet();
 const instant = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
@@ -17,15 +18,18 @@ function requirePlan(ok) {
 /** Pin an approved paid configuration to one location and its exact line pair.
  * The digest correlates trusted readbacks. It does not authenticate the host. */
 function reviewCoverage(input) {
-  requirePlan(exact(input, ['binding', 'locationId', 'ruleVersion', 'coverageMode', 'businessHours',
-    'customHours', 'mainRef', 'numberRef', 'ringSeconds'])
+  const updated = exact(input, ['binding', 'locationId', 'ruleVersion', 'coverageMode', 'businessHours',
+    'customHours', 'mainRef', 'numberRef', 'answering']);
+  requirePlan((updated || exact(input, ['binding', 'locationId', 'ruleVersion', 'coverageMode', 'businessHours',
+    'customHours', 'mainRef', 'numberRef', 'ringSeconds']))
     && exact(input.binding, ['companyId', 'agentId', 'configurationVersion', 'destinationId', 'environment', 'profile']));
   const binding = snapshotBinding(input.binding);
   const locationId = identifier(input.locationId, 'locationId', 96);
   const ruleVersion = identifier(input.ruleVersion, 'ruleVersion', 96);
   // Preserve the existing field order so issued Launch references remain stable.
   const plan = { binding, locationId, ruleVersion, ...reviewLine(input) };
-  const routeRef = createHash('sha256').update(JSON.stringify(['launch-coverage/1', plan])).digest('hex');
+  const revision = updated ? 'launch-coverage/2' : 'launch-coverage/1';
+  const routeRef = createHash('sha256').update(JSON.stringify([revision, plan])).digest('hex');
   const snapshot = Object.freeze({ ...plan, routeRef });
   reviewed.add(snapshot);
   return snapshot;
@@ -50,8 +54,8 @@ function current(row, plan, now) {
  */
 function decideCoverage(plan, evidence, nowMs) {
   if (!reviewed.has(plan) || !instant(nowMs) || !exact(evidence, ['callRef', 'call', 'route'])
-    || !reference(evidence.callRef) || !exact(evidence.call, callFields)
-    || !exact(evidence.route, routeFields)) return hold('evidence_unavailable');
+    || !reference(evidence.callRef) || !callShape(plan, evidence.call)
+    || !exact(evidence.route, plan.answering ? [...routeFields, 'checks'] : routeFields)) return hold('evidence_unavailable');
   const { call, route } = evidence;
   if (!current(call, plan, nowMs) || call.callRef !== evidence.callRef || call.state !== 'offered'
     || !instant(call.receivedAt)
@@ -67,6 +71,15 @@ function decideCoverage(plan, evidence, nowMs) {
     || (plan.coverageMode !== 'AfterHoursOnly' && route.afterHoursVerifiedAt === route.modeVerifiedAt)
     || route.modeVerifiedAt > call.receivedAt) return hold('mode_unverified');
 
+  if (plan.answering) {
+    const { checks } = route;
+    if (!exact(checks, ['stagedAt', 'restoredAt', 'probes', 'line', 'afterHoursCheckAt'])
+      || checks.afterHoursCheckAt !== route.afterHoursVerifiedAt
+      || !verifiedLineChecks(plan, checks, call, route.verifiedConcurrency)
+      || checks.restoredAt > route.modeVerifiedAt || route.modeVerifiedAt > route.activeSince) {
+      return hold('mode_unverified');
+    }
+  }
   return traceHandling(plan, call, route.verifiedConcurrency, nowMs);
 }
 

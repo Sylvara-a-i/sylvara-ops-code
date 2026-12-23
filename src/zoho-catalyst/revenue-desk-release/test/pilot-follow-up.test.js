@@ -11,10 +11,10 @@ const ref = n => n.toString(16).padStart(64, '0');
 const lines = { mainRef: ref(1), numberRef: ref(2) };
 const office = { ownerId: 'dispatcher.1', backupOwnerId: 'backup-2', deadline: 'staffed_30' };
 const input = { ...office, inboxRef: null, fallback: 'human_then_voicemail', humanRef: ref(3), voicemailRef: ref(4) };
-const review = (followUp, pair = lines) => reviewPilotSchedule({ ...proposal(), ...pair, followUp });
+const review = (followUp, pair = lines) => reviewPilotSchedule({ ...proposal('AfterHoursOnly'), ...pair, followUp });
 
-function exitHistory(admission, attempts = []) {
-  return { ...admission, source: 'independent_readback', observedAt: now - 1, validUntil: now + 1,
+function exitHistory({ routeRef, callRef, eventRef }, attempts = []) {
+  return { routeRef, callRef, eventRef, source: 'independent_readback', observedAt: now - 1, validUntil: now + 1,
     complete: true, attempts };
 }
 
@@ -32,15 +32,20 @@ function fixture(change = {}) {
   if (followUp.voicemailRef) paths.push({ kind: 'voicemail', when: paths.length ? 'human_unavailable' : 'fallback',
     path: [ref(2), ref(4)], testedAt: now - 9, terminal: 'voicemail', forwarding: 'none' });
   const proof = { ...current, ...office, deadline: followUp.deadline, paths, inboxRef: followUp.inboxRef,
+    staffedThrough: now + 3600000,
     channel: followUp.inboxRef ? 'office_and_email' : 'office',
     emailPolicy: followUp.inboxRef ? 'confirmed_save_only' : 'disabled' };
   const event = { ...current, callRef: ref(6), eventRef: ref(7) };
   const request = { requestRef: ref(8), contactRef: ref(9), sourceRevision: ref(10) };
+  const confirmedAt = now - 3;
+  const firstSavedAt = now - 2;
+  const dueAt = firstSavedAt + { next_opening: 0, staffed_30: 1800000, staffed_60: 3600000 }[followUp.deadline];
   const readback = { ...event, ...request, ...office, deadline: followUp.deadline, observedAt: now - 1,
+    confirmedAt, firstSavedAt, dueAt,
     result: 'saved', callbackRequested: true, contactStatus: 'confirmed' };
   const call = { ...event, observedAt: now, permission: 'current', consent: 'granted', state: 'active',
-    category: 'service_request', capture: 'confirmed', request, readback, exits: null };
-  const admission = { routeRef, callRef: event.callRef, eventRef: event.eventRef };
+    category: 'service_request', capture: 'confirmed', request: { ...request, confirmedAt, original: null }, readback, exits: null };
+  const admission = { routeRef, callRef: event.callRef, eventRef: event.eventRef, admittedAt: now - 8 };
   return { plan, proof, admission, call, review: () => pilotFollowUpDisposition(plan, proof, admission, call, now) };
 }
 
@@ -66,7 +71,7 @@ test('only an exact current independent office and optional after-save channel m
   for (const change of [
     { routeRef: ref(12) }, { source: 'proposal' }, { observedAt: now + 1 }, { validUntil: now },
     { ownerId: 'other' }, { backupOwnerId: 'other' }, { deadline: 'staffed_60' }, { inboxRef: ref(13) },
-    { channel: 'office' }, { emailPolicy: 'always' }, { message: 'unused' },
+    { channel: 'office' }, { emailPolicy: 'always' }, { message: 'unused' }, { staffedThrough: now },
   ]) assert.equal(verifiedPilotFollowUp(plan, { ...proof, ...change }, now), false);
   for (const change of [{ mainRef: ref(12) }, { numberRef: ref(12) }, { followUp: { ...plan.followUp } }]) {
     assert.equal(verifiedPilotFollowUp(Object.freeze({ ...plan, ...change }), proof, now), false);
@@ -114,9 +119,35 @@ test('a confirmed office request and a verified repeat remain distinct from each
   call.capture = 'repeat';
   assert.equal(review(), 'hold');
   call.readback.result = 'linked';
+  assert.equal(review(), 'hold');
+  const original = { requestRef: call.request.requestRef, firstSavedAt: now - 3600000, dueAt: now - 1800000 };
+  call.request.original = original;
+  Object.assign(call.readback, original);
   assert.equal(review(), 'linked_request');
+  call.readback.dueAt = now + 1800000;
+  assert.equal(review(), 'hold');
+  call.readback.dueAt = original.dueAt;
   call.readback.result = 'booked';
   assert.equal(review(), 'hold');
+});
+
+test('a save must follow the final caller confirmation and use the exact staffed deadline', () => {
+  for (const deadline of ['next_opening', 'staffed_30', 'staffed_60']) {
+    const { proof, admission, call, review } = fixture({ deadline });
+    assert.equal(review(), 'office_callback');
+    const valid = { ...call.readback };
+    for (const change of [{ confirmedAt: now - 2 }, { firstSavedAt: now - 4 }, { dueAt: valid.dueAt + 1 },
+      { firstSavedAt: now }, { dueAt: null }, { dueAt: now + 1 }]) {
+      call.readback = { ...valid, ...change };
+      assert.equal(review(), 'hold');
+    }
+    call.readback = valid;
+    call.request.confirmedAt = call.readback.confirmedAt = admission.admittedAt - 1;
+    assert.equal(review(), 'hold');
+    call.request.confirmedAt = call.readback.confirmedAt = now - 3;
+    proof.staffedThrough = now + 1;
+    if (deadline !== 'next_opening') assert.equal(review(), 'hold');
+  }
 });
 
 test('hold on withdrawn permission, exceptions, stale readbacks or mismatched corrected requests', () => {
@@ -173,7 +204,7 @@ test('only an independent no-answer on this exact human attempt can offer the se
   call.exits.attempts.push(attempt);
   assert.equal(review(), 'offer_voicemail');
   for (const change of [{ targetRef: ref(1) }, { attemptRef: 'unknown' }, { endedAt: now },
-    { outcome: 'answered' }, { outcome: 'unknown' }, { outcome: 'failed' }, { outcome: 'timeout' },
+    { outcome: 'answered' }, { outcome: 'unknown' }, { outcome: 'failed' }, { outcome: 'timeout' }, { endedAt: now - 9 },
     { outcome: 'busy' }, { outcome: 'ringing' }, { forwarded: true }]) {
     call.exits.attempts = [{ ...attempt, ...change }];
     assert.equal(review(), 'hold');

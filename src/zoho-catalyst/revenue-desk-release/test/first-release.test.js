@@ -74,6 +74,40 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates.exclusive_effect.claims_storage_engine_overlap, false);
 });
 
+test('each assisted or paid choice pins one priority without expanding older approval', () => {
+  const policy = gates.coverage_policy;
+  assert.equal(policy.revision, 'assisted_and_launch_v2');
+  assert.equal(gates['v0.5'].initial_coverage_scope, 'engineering_check_only');
+  for (const release of ['v0.5', 'v1.0']) assert.equal(gates[release].coverage_policy, policy.revision);
+  assert.deepEqual(Object.keys(policy.choices), gates['v0.5'].authorized_coverage);
+  for (const [mode, priorities] of Object.entries(policy.choices)) {
+    assert.deepEqual(priorities, mode === 'NoAnswerOverflowOnly' ? ['unanswered'] : ['first', 'unanswered']);
+  }
+  assert.equal(policy.combined_office_priority, 'unanswered');
+  assert.deepEqual(policy.overflow_conditions, ['no_answer', 'busy', 'either']);
+  assert.equal(policy.schedule_change_resets_limits, false);
+  assert.equal(policy.priority_change_resets_limits, false);
+  assert.equal(policy.automatic_fallback_to_unverified_choice, false);
+  assert.ok(policy.line_specific_proof.includes('restoration_and_next_call_outcome'));
+});
+
+test('only accepted monthly Launch terms can progress to manual paid review', () => {
+  const { capabilities, capability_names: names, commercial_review: review } = gates['v1.0'];
+  assert.deepEqual(Object.keys(names), capabilities);
+  assert.deepEqual(Object.values(names), [
+    'Flexible Coverage', 'Spam Filtering', 'Calendar Booking', 'CRM Integration',
+    'Job Screening', 'Call Transfers', 'Callback Reviews',
+  ]);
+  assert.deepEqual(review, {
+    eligible_plan: 'Launch', basis: 'per_location', frequency: 'monthly', meter: 'connected_ai_conversation',
+    aggregate_before_pricing: true, requires: ['distinct_accepted_terms', 'verified_paid_start',
+      'original_location_activation_and_policy', 'separate_setup_agreement', 'independent_period_readback',
+      'manual_invoice_and_usage_review'],
+    renewal: 'retain_accepted_base_allowance_and_rate', coverage_changes_price: false,
+    setup_changes_recurring_price: false, automatic_upgrade: false, automatic_posting: false,
+  });
+});
+
 test('only paid Launch requires one independently verified calendar and CRM pairing', () => {
   const launch = gates['v1.0'];
   assert.deepEqual(gates.receipts, {

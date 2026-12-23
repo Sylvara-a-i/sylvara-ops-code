@@ -5,6 +5,10 @@ const { exact, records, reference } = require('./carrier-evidence');
 const days = Object.freeze(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']);
 const overflow = ['NoAnswerOverflowOnly', 'AfterHoursAndOverflow'];
 const modes = ['AfterHoursOnly', ...overflow, 'AlwaysOn', 'CustomHours'];
+// Intl also accepts offsets and legacy aliases. Only the canonical regional
+// names listed by the runtime can identify an approved business time zone.
+const zones = new Set(Intl.supportedValuesOf('timeZone').filter(name => name.includes('/') && !name.startsWith('Etc/')));
+const isRegionalZone = zone => zones.has(zone);
 const formatters = new WeakMap();
 const instant = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -72,7 +76,7 @@ function localWindow(schedule, atMs) {
   const wall = hour + ':' + minute;
   const { range, rule } = ruleForDate(schedule, date, weekday, wall);
   const open = range !== 'Closed' && range.slice(0, 5) <= wall && wall < range.slice(6);
-  return { open, date, range, rule };
+  return { open, date, range, rule, wall };
 }
 
 // An overnight window is stored as two local days. Match the complete
@@ -104,15 +108,58 @@ function inWindow(schedule, atMs) {
   return localWindow(schedule, atMs).open;
 }
 
-function reviewLine(input, { splitOvernight = false } = {}) {
+// The priority applies to the chosen window. A combined schedule always
+// offers daytime calls to staff first and uses the choice only after closing.
+// "off" is an explicit voicemail decision. Missing timing is never proof.
+function overflowRule(input, needed, line) {
+  if (!needed) {
+    requirePlan(input === null);
+    return null;
+  }
+  requirePlan(exact(input, ['targetRef', 'condition', 'ringSeconds', 'voicemailSeconds']));
+  const { targetRef, condition, ringSeconds, voicemailSeconds } = input;
+  requirePlan(reference(targetRef) && targetRef !== line.numberRef
+    && ['busy', 'no_answer', 'either'].includes(condition)
+    && (condition === 'busy' ? ringSeconds === 0 : positive(ringSeconds) && Number.isSafeInteger(ringSeconds * 1000))
+    && (voicemailSeconds === 'off' || (positive(voicemailSeconds) && voicemailSeconds > ringSeconds
+      && Number.isSafeInteger(voicemailSeconds * 1000))));
+  return Object.freeze({ targetRef, condition, ringSeconds, voicemailSeconds });
+}
+
+function reviewAnswering(line) {
+  const { coverageMode: mode, answering } = line;
+  requirePlan(exact(answering, ['priority', 'staff', 'onCall', 'restoreRef', 'safeRef', 'urgentRef',
+    'displacementAcknowledged']));
+  const { priority, restoreRef, safeRef, urgentRef, displacementAcknowledged } = answering;
+  const afterClosing = mode === 'AfterHoursOnly' || mode === 'AfterHoursAndOverflow';
+  requirePlan(['first', 'unanswered'].includes(priority)
+    && (mode !== 'NoAnswerOverflowOnly' || priority === 'unanswered')
+    && [restoreRef, safeRef, urgentRef].every(value => reference(value) && value !== line.numberRef)
+    && safeRef !== line.mainRef && urgentRef !== line.mainRef
+    && typeof displacementAcknowledged === 'boolean'
+    && (mode !== 'AlwaysOn' || priority !== 'first' || displacementAcknowledged));
+  const staff = overflowRule(answering.staff, overflow.includes(mode)
+    || (!afterClosing && priority === 'unanswered'), line);
+  const onCall = overflowRule(answering.onCall, afterClosing && priority === 'unanswered', line);
+  return Object.freeze({ priority, staff, onCall, restoreRef, safeRef, urgentRef, displacementAcknowledged });
+}
+
+function reviewLine(input) {
   const { coverageMode, mainRef, numberRef, ringSeconds } = input;
   requirePlan(modes.includes(coverageMode) && reference(mainRef) && reference(numberRef) && mainRef !== numberRef);
+  const updated = Object.hasOwn(input, 'answering');
+  const businessHours = reviewSchedule(input.businessHours);
+  const customHours = input.customHours === null ? null : reviewSchedule(input.customHours, updated);
+  requirePlan(coverageMode === 'CustomHours' ? customHours?.timeZone === businessHours.timeZone : customHours === null);
+  const line = { coverageMode, businessHours, customHours, mainRef, numberRef };
+  if (updated) {
+    requirePlan(!Object.hasOwn(input, 'ringSeconds') && isRegionalZone(businessHours.timeZone));
+    return { ...line, answering: reviewAnswering(input) };
+  }
+  // Preserve the shape and digest of an earlier paid configuration.
   requirePlan(overflow.includes(coverageMode)
     ? positive(ringSeconds) && Number.isSafeInteger(ringSeconds * 1000) : ringSeconds === 0);
-  const businessHours = reviewSchedule(input.businessHours);
-  const customHours = input.customHours === null ? null : reviewSchedule(input.customHours, splitOvernight);
-  requirePlan(coverageMode === 'CustomHours' ? customHours?.timeZone === businessHours.timeZone : customHours === null);
-  return { coverageMode, businessHours, customHours, mainRef, numberRef, ringSeconds };
+  return { ...line, ringSeconds };
 }
 
 const callFields = Object.freeze(['routeRef', 'callRef', 'state', 'receivedAt', 'observedAt', 'validUntil', 'path', 'simultaneousCalls',
@@ -124,7 +171,7 @@ function staffTrace({ receivedAt, staff, ringStartedAt, ringEndedAt, observedAt 
   if (staff === 'not_rung') return ringStartedAt === null && ringEndedAt === null;
   if (!instant(ringStartedAt) || ringStartedAt < receivedAt || ringStartedAt > observedAt) return false;
   if (staff === 'ringing') return ringEndedAt === null;
-  return ['answered', 'no_answer'].includes(staff) && instant(ringEndedAt)
+  return ['answered', 'no_answer', 'busy'].includes(staff) && instant(ringEndedAt)
     && ringStartedAt <= ringEndedAt && ringEndedAt <= observedAt;
 }
 
@@ -133,6 +180,38 @@ function handling(plan, at) {
   if (plan.coverageMode === 'CustomHours') return inWindow(plan.customHours, at) ? 'custom' : 'outside';
   if (inWindow(plan.businessHours, at)) return overflow.includes(plan.coverageMode) ? 'overflow' : 'staff';
   return plan.coverageMode === 'NoAnswerOverflowOnly' ? 'outside' : 'after_hours';
+}
+
+function missRule(plan, mode) {
+  if (!plan.answering) return mode === 'overflow' ? {
+    condition: 'no_answer', ringSeconds: plan.ringSeconds, voicemailSeconds: 'off',
+  } : null;
+  if (mode === 'after_hours') return plan.answering.onCall;
+  return ['always_on', 'custom', 'overflow'].includes(mode) ? plan.answering.staff : null;
+}
+
+function callShape(plan, call) {
+  return exact(call, plan.answering ? [...callFields, 'staffRef'] : callFields);
+}
+
+// Only an independently observed outcome for the selected target qualifies.
+// A timeout, elapsed wall time or a busy destination on a different leg
+// cannot establish that an office or its on-call team missed this call.
+function missedCondition(rule, call) {
+  if (call.staff !== rule.condition && rule.condition !== 'either') return false;
+  const elapsed = call.ringEndedAt - call.ringStartedAt;
+  if (rule.voicemailSeconds !== 'off' && elapsed >= rule.voicemailSeconds * 1000) return false;
+  return call.staff === 'busy' || (call.staff === 'no_answer' && elapsed >= rule.ringSeconds * 1000);
+}
+
+// A real staff pickup always excludes AI. A rehearsal only proves office
+// precedence if the pickup beat every enabled timeout and voicemail.
+function timelyPickup(plan, trace, at) {
+  const rule = missRule(plan, handling(plan, at));
+  if (!rule) return true;
+  const elapsed = trace.ringEndedAt - trace.ringStartedAt;
+  return elapsed > 0 && (rule.condition === 'busy' || elapsed < rule.ringSeconds * 1000)
+    && (rule.voicemailSeconds === 'off' || elapsed < rule.voicemailSeconds * 1000);
 }
 
 // Check the entire observed offer. A late read can land in the same
@@ -150,7 +229,7 @@ function sameHandling(plan, start, end) {
 
 // A route trace says how the call reached this line. The separate free and
 // paid policies must validate their own binding, authority and time limits.
-function traceHandling(plan, call, verifiedConcurrency, nowMs) {
+function traceHandling(plan, call, verifiedConcurrency, nowMs, windowAt = call.receivedAt) {
   // The initial supported topology is one business line and one terminal.
   // Even a unique third hop needs a separate review before it is accepted.
   let path;
@@ -159,19 +238,20 @@ function traceHandling(plan, call, verifiedConcurrency, nowMs) {
   if (path[0] !== plan.mainRef || !path.every(reference)) return hold('path_unverified');
   if (new Set(path).size !== path.length) return hold('forwarding_loop');
   if (path.length > 2 || (path.length === 2 && path[1] !== plan.numberRef)) return hold('path_unverified');
-  if (!staffTrace(call)) return hold('staff_unverified');
+  if (!staffTrace(call) || (!plan.answering && call.staff === 'busy')) return hold('staff_unverified');
+  const mode = handling(plan, windowAt);
+  const rule = missRule(plan, mode);
+  if (plan.answering) {
+    const expected = call.staff === 'not_rung' ? null : rule?.targetRef ?? plan.mainRef;
+    if (call.staffRef !== expected) return hold('staff_unverified');
+  }
   if (call.staff === 'answered' || call.staff === 'ringing') return decision('staff', call.staff);
-
-  const mode = handling(plan, call.receivedAt);
-  if (!sameHandling(plan, call.receivedAt, nowMs)) return hold('schedule_changed');
+  const windowEnd = windowAt + (nowMs - call.receivedAt);
+  if (!instant(windowEnd) || !sameHandling(plan, windowAt, windowEnd)) return hold('schedule_changed');
   if (mode === 'outside') return decision('outside_window', 'not_scheduled');
-  if (mode === 'staff' || (mode === 'overflow' && call.staff === 'not_rung')) return decision('staff', 'staff_first');
-  if (mode === 'overflow') {
-    // Use independent start/end evidence. Time elapsed since the inbound call
-    // cannot establish that the dispatcher actually had time to answer.
-    if (call.staff !== 'no_answer' || call.ringEndedAt - call.ringStartedAt < plan.ringSeconds * 1000) {
-      return hold('timing_unverified');
-    }
+  if (mode === 'staff' || (rule && call.staff === 'not_rung')) return decision('staff', 'staff_first');
+  if (rule) {
+    if (!missedCondition(rule, call)) return hold('timing_unverified');
   } else if (call.staff !== 'not_rung') return hold('unexpected_staff_route');
   if (path.length !== 2) return hold('path_unverified');
   if (!positive(call.simultaneousCalls) || !positive(verifiedConcurrency)
@@ -179,4 +259,5 @@ function traceHandling(plan, call, verifiedConcurrency, nowMs) {
   return decision('admission_required', mode);
 }
 
-module.exports = { days, reviewSchedule, inWindow, localWindow, customWindow, reviewLine, sameHandling, traceHandling, callFields };
+module.exports = { days, reviewSchedule, inWindow, localWindow, customWindow, reviewLine, sameHandling,
+  traceHandling, timelyPickup, callShape, isRegionalZone, handling };

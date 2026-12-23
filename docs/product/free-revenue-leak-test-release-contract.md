@@ -43,8 +43,8 @@ using it. Prior installation receipts describe only the old scope.
   and keep public sharing closed. Reuse the original conversion for the
   internal Journey. Require the native signed submission, independent V3
   verification, inactive staging, configuration approval and fresh activation
-  readback in order. Keep the test callback-only. Qualify after hours
-  first, then verify the [selected schedule](#assisted-test-schedules) on
+  readback in order. Keep the test callback-only. Use after hours for the first
+  engineering check. Verify the [selected schedule](#assisted-test-schedules) on
   the actual line. Preserve the original after-hours request. Count each
   accepted connection once, including repeat and suspected spam calls. Link
   a verified repeat to the original open request. Name the callback owner
@@ -72,24 +72,54 @@ limits. A preference, active paid route or previous test cannot supply proof.
 
 | Requested coverage | What to verify independently |
 | --- | --- |
-| After hours | The office keeps open hours. Check a closed period and a special opening. |
-| Daytime overflow | Staff answer first. Confirm an actual unanswered ring of the agreed length. Keep closed hours unchanged. |
-| After hours plus overflow | Verify both paths separately on the combined configuration. Count each call once. |
-| All hours | Confirm first answer at both open and closed times. Preserve the original handling for restoration. |
-| Custom hours | Verify both edges of the agreed windows in the shop's time zone, including exceptions. Leave other times unchanged. |
+| After hours | Keep open hours unchanged. When closed, answer first or follow a missed call to the approved on-call team. |
+| Daytime overflow | Staff answer first during office hours. Cover the approved busy or no-answer condition. Keep closed hours unchanged. |
+| After hours plus overflow | Use daytime overflow and one of the two closed-hours choices. Check both and count each call once. |
+| All hours | Answer first around the clock or handle unanswered calls around the clock. First answer can displace staff bookings and exhaust the limit quickly. Prefer overflow when staff already book well. |
+| Custom hours | Choose first answer or overflow inside approved windows. Verify both edges, overnight periods, holidays and exceptions in the shop's time zone. Leave other times alone. |
 
-For each choice verify the original handling, stop, fallback and restoration.
-A forwarded call alone does not prove a miss. Separate actual unanswered
-rings, closed-hours demand and ordinary first answers. If the reason is
-unknown, keep it unknown. Attribute new work to the original request and
-show the actual outcome only after office confirmation. Repeats can cross
-shifts without creating a second opportunity.
+These nine combinations share one location policy for the assisted test and
+paid Launch. Each needs independent line ownership, signed scope, timing,
+voicemail precedence, capacity, fallback and restoration checks. A busy
+signal needs positive evidence. No answer needs a measured interval.
+Verify both if either may trigger the route. The daytime office and a
+closed-hours team may have different rules. Never substitute a forwarded
+call for proof of a miss. Offer an explicit alternative for an unsupported
+choice and obtain fresh approval before using it.
 
-Keep the callback owner, backup and due time separate from where a caller
-may go on refusal or failed capture. Verify a direct fallback that cannot
-return to the forwarding rule. Avoid a second intake after normal capture.
-Require independent proof before claiming a save, delivery or office action.
-No test approval permits routine live transfers, booking or outbound sales.
+Keep the callback owner, backup and due time separate from the caller's
+alternative on refusal, failed capture or a request for a person. Check
+the direct human destination, direct mailbox or ordered pair for loops.
+A confirmed request needs one office task. Optional inbox notification
+requires a verified destination and a successful save. Give staffed overflow
+prompt attention. Agree on the next staffed checkpoint and safe on-call
+procedure for evenings and continuous coverage. No test approval permits
+routine transfers, booking, payment or outbound sales.
+
+Keep one test clock and one count across all windows, changes, interruptions
+and retries. Allow the last admitted call to settle. Report excess connections
+and verify the next recipient and outcome after restoring the original route.
+Separate observed busy, unanswered and first-answer calls. Count a repeat
+against the call limit but link the same issue to its original request.
+Compare similar hours. Recommend a change, the current setup or more evidence.
+Preserve unknowns. Do not extrapolate revenue from a quiet test.
+
+### Monthly review
+
+The private accepted agreement controls the monthly base, included minutes,
+additional minute rate and setup decision for one paid location. Verify the
+start, terms, revision and period independently. Retain the same base and
+allowance at renewal. Never use a schedule, company count, setup decision
+or volume change as a pricing trigger. A free test cannot create a paid period.
+
+Accumulate verified conversation durations before pricing. Include connected
+spam and repeats. Exclude the greeting, staff-only calls and human time after
+handoff. Compare carrier expenses separately. Hold unresolved time, fractional
+policy decisions, corrections, missing acknowledgments and discrepancies for
+manual review. Check initial service, one-time setup and closed-period usage
+separately without duplicating a base fee. Reconcile any pending invoice and
+the existing webhook effects before a retry. Keep usage posting, notices and
+plan changes disabled.
 
 ### Paid workflow
 

@@ -60,10 +60,52 @@
         "separate_prospect_participation_approval"
       ]
     },
+    "coverage_policy": {
+      "revision": "assisted_and_launch_v2",
+      "choices": {
+        "AfterHoursOnly": [
+          "first",
+          "unanswered"
+        ],
+        "NoAnswerOverflowOnly": [
+          "unanswered"
+        ],
+        "AfterHoursAndOverflow": [
+          "first",
+          "unanswered"
+        ],
+        "AlwaysOn": [
+          "first",
+          "unanswered"
+        ],
+        "CustomHours": [
+          "first",
+          "unanswered"
+        ]
+      },
+      "combined_office_priority": "unanswered",
+      "overflow_conditions": [
+        "no_answer",
+        "busy",
+        "either"
+      ],
+      "line_specific_proof": [
+        "ownership_and_original_destination",
+        "approved_alternative_and_stop",
+        "voicemail_precedence",
+        "current_priority_and_each_authorized_condition",
+        "restoration_and_next_call_outcome"
+      ],
+      "schedule_change_resets_limits": false,
+      "priority_change_resets_limits": false,
+      "automatic_fallback_to_unverified_choice": false
+    },
     "v0.5": {
       "purpose": "free_test",
       "entry": "assisted Form 1",
       "initial_coverage": "AfterHoursOnly",
+      "initial_coverage_scope": "engineering_check_only",
+      "coverage_policy": "assisted_and_launch_v2",
       "authorized_coverage": ["AfterHoursOnly", "NoAnswerOverflowOnly", "AfterHoursAndOverflow", "AlwaysOn", "CustomHours"],
       "schedule_selection": {
         "plans_per_test": 1,
@@ -96,6 +138,36 @@
     },
     "v1.0": {
       "purpose": "paid_launch",
+      "coverage_policy": "assisted_and_launch_v2",
+      "capability_names": {
+        "coverage": "Flexible Coverage",
+        "spam_review": "Spam Filtering",
+        "calendar_booking": "Calendar Booking",
+        "crm_integration": "CRM Integration",
+        "qualification": "Job Screening",
+        "warm_transfer": "Call Transfers",
+        "managed_review": "Callback Reviews"
+      },
+      "commercial_review": {
+        "eligible_plan": "Launch",
+        "basis": "per_location",
+        "frequency": "monthly",
+        "meter": "connected_ai_conversation",
+        "aggregate_before_pricing": true,
+        "requires": [
+          "distinct_accepted_terms",
+          "verified_paid_start",
+          "original_location_activation_and_policy",
+          "separate_setup_agreement",
+          "independent_period_readback",
+          "manual_invoice_and_usage_review"
+        ],
+        "renewal": "retain_accepted_base_allowance_and_rate",
+        "coverage_changes_price": false,
+        "setup_changes_recurring_price": false,
+        "automatic_upgrade": false,
+        "automatic_posting": false
+      },
       "eligible_origins": ["reviewed_free_test", "direct_paid"],
       "capabilities": [
         "coverage", "spam_review", "calendar_booking", "crm_integration",

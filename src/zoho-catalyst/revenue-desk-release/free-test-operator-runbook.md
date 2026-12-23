@@ -45,8 +45,13 @@ necessary for full acceptance. Never expose the operator route for self-service.
 Keep the original after-hours trial unchanged. Every new trial remains
 callback-only. Use the iPad to discuss the [five schedules](../../../docs/product/free-revenue-leak-test-release-contract.md#assisted-test-schedules)
 and choose one with the owner. Confirm hours, time zone, exceptions and
-who should answer first. For overflow, check the office pickup, elapsed
-ring time and voicemail timing. For combined coverage verify both paths.
+who should answer first. For overflow, verify busy and timed no-answer
+behavior as selected. Check voicemail precedence and a real staff pickup.
+For combined coverage verify daytime overflow and either first answer or
+a missed on-call ring at night. Check both open and closed times for
+round-the-clock coverage. For custom hours test both edges, exceptions
+and overnight handling. Confirm the risk of displacing staff bookings and
+using the test limit early. Verify the safe alternative and urgent process.
 Confirm the backup and where an unserved caller can go without a loop.
 Keep the proposal separate from Form 1, signed scope and activation.
 Stop if any reader, form, route or report cannot support the exact choice.
