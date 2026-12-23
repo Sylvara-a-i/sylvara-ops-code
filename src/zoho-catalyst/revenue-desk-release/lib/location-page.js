@@ -1,6 +1,7 @@
 'use strict';
 
 const { renderLocationView, styleHash } = require('./location-view');
+const { createFormReader } = require('./operator-form');
 
 const headers = Object.freeze({
   'Content-Type': 'text/html; charset=utf-8',
@@ -21,26 +22,23 @@ const uncertain = reply(409, 'Save unconfirmed. Check the current version and hi
 // A single trusted route must select the location, authenticate the operator
 // and provide the original Origin and raw form bytes. No URL parameters.
 function createLocationPage({ origin, editor }) {
-  const url = new URL(origin);
-  if (url.protocol !== 'https:' || url.origin !== origin || typeof editor?.open !== 'function'
+  const readForm = createFormReader(origin, ['formToken', 'ruleVersion', 'option']);
+  if (typeof editor?.open !== 'function'
       || typeof editor?.save !== 'function') throw new Error('Private location host required.');
 
   return async function page(request) {
     let saving = false;
     try {
-      const { method, origin: source, contentType, body } = request;
+      const { method, body } = request;
       let result;
       if (method === 'GET' && (body === undefined || (Buffer.isBuffer(body) && body.length === 0))) {
         result = await editor.open();
-      } else if (method === 'POST' && source === origin && contentType === 'application/x-www-form-urlencoded'
-        && Buffer.isBuffer(body) && body.length <= 256) {
-        const fields = new URLSearchParams(body.toString('utf8'));
-        if (fields.size !== 3 || !['formToken', 'ruleVersion', 'option'].every(name => fields.has(name))) {
-          return unavailable;
-        }
+      } else {
+        const fields = readForm(request);
+        if (!fields) return unavailable;
         saving = true;
-        result = await editor.save(Object.fromEntries(fields));
-      } else return unavailable;
+        result = await editor.save(fields);
+      }
 
       if (result.status === 'unconfirmed') return uncertain;
       if (!result.view) return unavailable;
