@@ -8,6 +8,20 @@ const { validReviewOwner, validEntry, timestamp: time, evidenceKey: id } = requi
 const { reconcileBillingLink } = require("../functions/crm_billing_orchestrator/lib/billing-link-reconciliation");
 
 const digest = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const monthKey = (subscription, startMs) => digest(subscription, startMs);
+
+// Use the exact keys used by invoice_history and usage_months. A pending
+// base can precede its allowance, so deriving its key must not create one.
+function invoiceDocumentKeys({ scope, invoiceKey, subscriptionKey, agreementRef, basePeriod, usagePeriod }) {
+  const subscription = digest(scope.billingOrganizationId, subscriptionKey);
+  return {
+    invoice: digest(scope.billingOrganizationId, invoiceKey),
+    base: monthKey(subscription, basePeriod.startMs),
+    usage: usagePeriod === null ? null : monthKey(subscription, usagePeriod.startMs),
+    owner: digest(scope.billingOrganizationId, scope.clientId, scope.locationKey, agreementRef)
+  };
+}
+
 const disabled = { invoiceReview: "pending", postingCapability: false, paidExecutionEligible: false,
   billingAuthority: false, automaticBilling: false, resubmit: false, billableMinutes: null, chargeMinor: null };
 
@@ -256,6 +270,11 @@ function createMonthlyUsageLedger(db, owner) {
       month TEXT NOT NULL REFERENCES usage_months(month), revision TEXT NOT NULL,
       proof TEXT NOT NULL, PRIMARY KEY (month, revision)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS reviewed_invoice_documents (
+      invoice TEXT PRIMARY KEY, base_month TEXT UNIQUE NOT NULL, owner TEXT NOT NULL,
+      usage_month TEXT UNIQUE REFERENCES usage_months(month),
+      CHECK (usage_month IS NULL OR usage_month <> base_month)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS usage_history (
       usage TEXT NOT NULL, version INTEGER NOT NULL, month TEXT NOT NULL REFERENCES usage_months(month),
       kind TEXT NOT NULL, occurred_ms INTEGER NOT NULL, quantity INTEGER NOT NULL,
@@ -299,6 +318,9 @@ function createMonthlyUsageLedger(db, owner) {
   const conflictingOwner = db.prepare(`SELECT 1 FROM usage_history
     WHERE usage = ? AND (month <> ? OR kind <> ? OR owner_binding <> ?) LIMIT 1`);
   const invoiceHead = db.prepare("SELECT * FROM invoice_history WHERE usage = ? ORDER BY sequence DESC LIMIT 1");
+  const reviewedDocument = db.prepare("SELECT base_month, usage_month FROM reviewed_invoice_documents WHERE invoice=?");
+  const usageDocument = db.prepare("SELECT invoice FROM reviewed_invoice_documents WHERE usage_month=?");
+  const baseDocument = db.prepare("SELECT invoice FROM reviewed_invoice_documents WHERE base_month=?");
   const customerConflict = db.prepare(`SELECT 1 FROM invoice_history i
     LEFT JOIN usage_history u ON u.usage = i.usage AND u.version = i.version
     LEFT JOIN usage_months m ON m.month = u.month
@@ -392,7 +414,7 @@ function createMonthlyUsageLedger(db, owner) {
     const { scenario: { period }, mapping, snapshot: { service, entry } } = batch;
     const subscription = subscriptionKey(link.billingSubscriptionId);
     const { startMs, endMs } = period;
-    const month = digest(subscription, startMs);
+    const month = monthKey(subscription, startMs);
     const reference = mapping.subscriptionReference;
     const terms = digest(mapping.policyReviewVersion, reference, mapping.evidenceReference);
     const customer = digest(scope.billingOrganizationId, link.billingCustomerId);
@@ -701,8 +723,16 @@ function createMonthlyUsageLedger(db, owner) {
         const { count } = db.prepare("SELECT COUNT(*) AS count FROM usage_snapshots WHERE month=? AND observed_ms=?")
           .get(month, observedAtMs);
         requireEvidence(count === 2, "snapshot_revision_conflict");
+        const invoice = expectedInvoice.initial ?? expectedInvoice.proposed ?? expectedInvoice.unposted;
         requireEvidence(!db.prepare("SELECT 1 FROM invoice_history WHERE invoice = ? LIMIT 1")
-          .get(expectedInvoice.initial ?? expectedInvoice.proposed ?? expectedInvoice.unposted), "invoice_already_bound");
+          .get(invoice), "invoice_already_bound");
+        // A retained initial document has no usage month. Only the following
+        // document can carry the closed month's usage, never its own base month.
+        const assigned = (unposted ? usageDocument : baseDocument).get(month);
+        requireEvidence(!assigned || assigned.invoice === invoice, "invoice_already_bound");
+        const reviewed = reviewedDocument.get(invoice);
+        requireEvidence(!reviewed || (unposted ? reviewed.usage_month === month
+          : reviewed.base_month === month && initial === (reviewed.usage_month === null)), "invoice_already_bound");
       }
       if (initial) {
         // Keep the first base comparison read-only and separate from the
@@ -810,6 +840,14 @@ function createMonthlyUsageLedger(db, owner) {
       requireEvidence(lost || observedCustomer === customer, "invoice_customer_conflict");
       const provider = lost ? null : digest(scope.billingOrganizationId, providerUsageKey);
       const invoice = invoiceKey === null ? null : digest(scope.billingOrganizationId, invoiceKey);
+      if (invoice) {
+        const reviewed = reviewedDocument.get(invoice);
+        requireEvidence(!reviewed || reviewed.usage_month === row.month, "invoice_already_bound");
+        // A different original cannot silently replace a pending document.
+        // A verified void and correction still follow the transition checks below.
+        const original = usageDocument.get(row.month);
+        requireEvidence(state !== "invoiced" || !original || original.invoice === invoice, "invoice_already_bound");
+      }
       const existing = db.prepare("SELECT * FROM invoice_history WHERE usage = ? AND sequence = ?")
         .get(row.usage, sequence);
       if (existing) {
@@ -860,4 +898,4 @@ function createMonthlyUsageLedger(db, owner) {
     reviewUnpostedMonth });
 }
 
-module.exports = { createMonthlyUsageLedger };
+module.exports = { createMonthlyUsageLedger, invoiceDocumentKeys };

@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: same } = require('node:util');
-const { createMonthlyUsageLedger } = require('../../crm-billing-orchestrator/tools/monthly-usage-ledger');
+const { createMonthlyUsageLedger, invoiceDocumentKeys } = require('../../crm-billing-orchestrator/tools/monthly-usage-ledger');
 const { evidenceKey, timestamp } = require('../../crm-billing-orchestrator/tools/billing-review-scope');
 const { disabled, exact, records, requireEvidence: check, Hold } = require('./carrier-evidence');
 const { createLaunchAgreementReview } = require('./launch-agreement');
@@ -63,7 +63,8 @@ function itemize(source, agreement, batch, initial, refs, at, maxAgeMs) {
  * Synthetic comparison only. This model separates an initial base from a
  * following pending base and prior-period usage. It does not establish a
  * provider's timing or permissions. Record the exact closed snapshot with
- * reviewMonth before comparing. No reservation, posting or delivery here.
+ * reviewMonth before comparing. Comparison is read-only. Explicitly retain
+ * the reviewed document identities before advancing to another renewal.
  */
 function createLaunchPendingReview(options) {
   const { db, scope, now, maxAgeMs } = options;
@@ -73,8 +74,36 @@ function createLaunchPendingReview(options) {
   const terms = createLaunchAgreementReview(options);
   const ledger = createMonthlyUsageLedger(db, scope);
   const version = db.prepare('SELECT total_changes() AS localWrites, data_version AS externalWrites FROM pragma_data_version');
+  const previous = db.prepare(`SELECT renewal.owner FROM reviewed_invoice_documents renewal
+    JOIN reviewed_invoice_documents earlier ON earlier.base_month=renewal.usage_month
+    AND earlier.owner=renewal.owner WHERE renewal.base_month=?`);
+  const owners = db.prepare(`SELECT * FROM reviewed_invoice_documents
+    WHERE invoice=? OR base_month=? OR usage_month=? LIMIT 2`);
 
-  return function compare(input) {
+  function unrecordedDocuments(initial, pending) {
+    const renewal = invoiceDocumentKeys(pending);
+    if (!initial) {
+      // The previous review must have identified this month's base. Missing
+      // history cannot prove the same invoice was not used for an earlier fee.
+      const prior = previous.get(renewal.usage);
+      check(prior?.owner === renewal.owner, 'prior_review_required');
+    }
+    const documents = initial ? [invoiceDocumentKeys(initial), renewal] : [renewal];
+    let matches = 0;
+    for (const { invoice, base, usage, owner } of documents) {
+      const rows = owners.all(invoice, base, usage);
+      if (!rows.length) continue;
+      const [row] = rows;
+      check(rows.length === 1 && row.invoice === invoice && row.base_month === base
+        && row.usage_month === usage && row.owner === owner, 'document_conflict');
+      matches++;
+    }
+    // The original and first renewal are always retained together.
+    check(!matches || matches === documents.length, 'document_history_incomplete');
+    return matches ? [] : documents;
+  }
+
+  function inspect(input) {
     try {
       check(!db.isTransaction && exact(input, ['closed', 'following', 'initial', 'pending']), 'evidence_unavailable');
       const at = now(), before = version.get();
@@ -90,15 +119,16 @@ function createLaunchPendingReview(options) {
         && following.snapshot.billing.subscription.status === 'active', 'agreement_unverified');
 
       const refs = new Set();
+      if (prior.initial) itemize(initial, prior, closed, true, refs, at, maxAgeMs);
+      const listed = itemize(pending, next, following, false, refs, at, maxAgeMs);
+      check(same(pending.usagePeriod, prior.period) && pending.usagePeriod !== closed.scenario.period,
+        'pending_usage_unverified');
+      const documents = unrecordedDocuments(initial, pending);
       if (prior.initial) {
-        itemize(initial, prior, closed, true, refs, at, maxAgeMs);
         const first = ledger.reviewInitialBase(closed, initial.invoiceKey);
         check(first.status === 'pending_invoice_review' && first.baseMinor === prior.baseMinor
           && first.usageReview === 'separate', 'initial_unverified');
       }
-      const listed = itemize(pending, next, following, false, refs, at, maxAgeMs);
-      check(same(pending.usagePeriod, prior.period) && pending.usagePeriod !== closed.scenario.period,
-        'pending_usage_unverified');
       const month = ledger.reviewUnpostedMonth(closed, pending.invoiceKey,
         { revision: pending.usageRevision, overageMinor: listed }, following);
       const voice = month.allowanceScenario?.voice;
@@ -114,7 +144,7 @@ function createLaunchPendingReview(options) {
         && same(input, pinned) && same(before, version.get()), 'evidence_changed');
       const deltaMinor = voice.overageMinor - listed;
       const adjustment = month.holds.includes('late_usage_review') || month.holds.includes('usage_correction_review');
-      if (deltaMinor && !adjustment) return held('unexplained_usage');
+      check(!deltaMinor || adjustment, 'unexplained_usage');
       // A document can change identity without changing any totals.
       // Keep the comparison revision independent of read times and line order.
       const document = row => row && [row.invoiceKey, row.status, row.subtotalMinor, row.usageRevision,
@@ -122,14 +152,44 @@ function createLaunchPendingReview(options) {
           line.period.startMs, line.period.endMs]).sort(([a], [b]) => a < b ? -1 : 1)];
       const comparisonRevision = createHash('sha256').update(JSON.stringify(['pending-voice/1', prior.agreementRef,
         month.previewRevision, document(initial), document(pending)])).digest('hex');
-      return Object.freeze({ ...manual, status: adjustment ? 'adjustment_review' : 'synthetic_match',
+      const reviewed = Object.freeze({ ...manual, status: adjustment ? 'adjustment_review' : 'synthetic_match',
         usagePeriod: prior.period, pendingBasePeriod: next.period, baseMinor: prior.baseMinor,
         originalSetupMinor: prior.setupMinor, excessMinutes: month.monthlyVoice.excessMinutes,
         closedUsageMinor: voice.overageMinor, closedBasePlusUsageMinor: month.monthlyVoice.basePlusVoiceMinor,
         pendingSubtotalMinor: pending.subtotalMinor, adjustmentPreviewMinor: deltaMinor,
         usagePreviewRevision: month.previewRevision, comparisonRevision });
-    } catch (error) { return held(error instanceof Hold ? error.message : 'evidence_unavailable'); }
-  };
+      return { reviewed, before, pinned, end, documents };
+    } catch (error) { return { reviewed: held(error instanceof Hold ? error.message : 'evidence_unavailable') }; }
+  }
+
+  const compare = input => inspect(input).reviewed;
+
+  // A separate local receipt binds identity, never the price or entitlement.
+  // Valid corrections can change the comparison revision on that same invoice.
+  function recordDocuments(input, comparisonRevision) {
+    let locked = false;
+    try {
+      const { reviewed, before, pinned, end, documents } = inspect(input);
+      if (reviewed.status === 'reconciliation_required') return reviewed;
+      check(reviewed.comparisonRevision === comparisonRevision, 'comparison_changed');
+      db.exec('BEGIN IMMEDIATE');
+      locked = true;
+      const at = now();
+      check(timestamp(at) && at >= end && at - pinned.closed.observedAtMs < maxAgeMs
+        && at < reviewed.pendingBasePeriod.endMs && same(input, pinned) && same(before, version.get()), 'evidence_changed');
+      const insert = db.prepare(`INSERT INTO reviewed_invoice_documents
+        (invoice, base_month, usage_month, owner) VALUES (?,?,?,?)`);
+      for (const { invoice, base, usage, owner } of documents) {
+        check(insert.run(invoice, base, usage, owner).changes === 1, 'document_history_incomplete');
+      }
+      check(!unrecordedDocuments(pinned.initial, pinned.pending).length, 'document_history_incomplete');
+      db.exec('COMMIT');
+      locked = false;
+      return Object.freeze({ ...manual, status: 'documents_recorded', duplicate: !documents.length, comparisonRevision });
+    } catch (error) { return held(error instanceof Hold ? error.message : 'receipt_unavailable'); }
+    finally { if (locked && db.isTransaction) db.exec('ROLLBACK'); }
+  }
+  return Object.freeze(Object.assign(compare, { recordDocuments }));
 }
 
 module.exports = { createLaunchPendingReview };
