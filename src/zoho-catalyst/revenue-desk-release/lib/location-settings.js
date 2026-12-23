@@ -42,7 +42,11 @@ function list(value, max) {
 }
 
 function choice(input) {
-  fields(input, ['hours', 'area', 'services', 'newCaller', 'existingCaller', 'callbackFallback']);
+  const managed = Object.hasOwn(input, 'backupMinutes');
+  fields(input, ['hours', 'area', 'services', 'newCaller', 'existingCaller', 'callbackFallback',
+    ...(managed ? ['backupMinutes'] : [])]);
+  if (managed) requireValue(Number.isSafeInteger(input.backupMinutes) && input.backupMinutes >= 1
+    && input.backupMinutes <= 1440);
   const { newCaller, existingCaller, callbackFallback } = input;
   requireValue(steps.includes(newCaller) && steps.includes(existingCaller)
     && typeof callbackFallback === 'boolean'
@@ -51,7 +55,8 @@ function choice(input) {
   const services = stringArray(requested, 'services', { minimum: 1, maximum: 20, itemMaximum: 60 });
   requireValue(services.every((service, i) => service === requested[i]));
   return Object.freeze({ hours: line(input.hours), area: line(input.area),
-    services: Object.freeze(services.map(line)), newCaller, existingCaller, callbackFallback });
+    services: Object.freeze(services.map(line)), newCaller, existingCaller, callbackFallback,
+    ...(managed ? { backupMinutes: input.backupMinutes } : {}) });
 }
 
 // Each option is a complete reviewed combination. An editor cannot splice one
@@ -65,6 +70,7 @@ function locationSettings(input) {
   const name = displayName(input.name, 'location');
   const office = displayName(input.office, 'office');
   const options = Object.freeze(list(input.options, 12).map(choice));
+  requireValue(options.every(option => Object.hasOwn(option, 'backupMinutes') === Object.hasOwn(options[0], 'backupMinutes')));
   requireValue(new Set(options.map(digest)).size === options.length);
   const scope = digest(['launch-location/1', binding.environment, binding.companyId, locationId]);
   const catalog = digest([scope, binding, templateVersion, name, office, options]);
@@ -287,6 +293,8 @@ function createLocationSettings(input) {
   const key = Object.freeze({ scope: plan.scope, catalog: plan.catalog });
   return Object.freeze({ key,
     initial: (option, actor, at) => revision(plan, null, option, actor, at, 'initial'),
+    // A valid draft identifies a selection. It never establishes a release.
+    inspectDraft: (row, at) => { requireValue(time(at)); return checkedRow(plan, row, at); },
     editor: options => editor(plan, key, options),
     office: options => office(plan, key, options) });
 }

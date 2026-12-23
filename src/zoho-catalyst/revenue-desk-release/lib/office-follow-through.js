@@ -1,0 +1,448 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+const { bounded } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
+const { exact, records } = require('./carrier-evidence');
+
+const receipts = new WeakMap();
+const flagged = new Set(['likely_spam', 'wrong_number', 'sales_pitch']);
+const inactiveBookings = new Set(['cancelled', 'missed']);
+const categories = new Set(['service_request', 'existing_job', 'uncertain', 'unsuitable', ...flagged]);
+const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(value);
+const time = value => Number.isSafeInteger(value) && value >= 0;
+const scopeKeys = ['companyId', 'locationId', 'profile', 'environment'];
+const outerKeys = ['scope', 'periodId', 'access', 'observedAt', 'validUntil'];
+
+function check(ok) {
+  if (!ok) throw new Error('Office evidence requires review.');
+}
+
+const fields = (row, keys) => check(exact(row, keys));
+const list = rows => records(rows, 10000, 0);
+
+// Use the minimum canonical projection. A keyword, caller number or model tag
+// alone must never suppress a request. Retain ambiguous calls for a person.
+function classifyOfficeCall(call, nonService = null) {
+  if (!exact(call, ['outcome', 'customerType', 'requestKind', 'urgency', 'configuredAnalysisComplete',
+    'sensitiveDataMinimized', 'officeFollowUpRequired', 'callbackNumberConfirmed', 'bookableOpportunity'])
+    || call.configuredAnalysisComplete !== true || call.sensitiveDataMinimized !== false
+    || call.urgency !== 'routine') return 'uncertain';
+  const { outcome, customerType, requestKind, officeFollowUpRequired, callbackNumberConfirmed,
+    bookableOpportunity } = call;
+  if (outcome === 'spam') {
+    if (!['new', 'unknown'].includes(customerType) || requestKind !== 'unknown'
+      || officeFollowUpRequired !== false || callbackNumberConfirmed !== false
+      || bookableOpportunity !== false) return 'uncertain';
+    if (nonService === null) return 'likely_spam';
+    return flagged.has(nonService) ? nonService : 'uncertain';
+  }
+  if (nonService !== null || !['new', 'existing'].includes(customerType)) return 'uncertain';
+  if (outcome === 'existing_customer' && customerType === 'existing' && requestKind === 'existing_job_follow_up'
+    && officeFollowUpRequired === true && bookableOpportunity === false) return 'existing_job';
+  if (outcome === 'potential_job' && requestKind === 'new_service_request' && bookableOpportunity === true
+    && officeFollowUpRequired === true) return 'service_request';
+  if (['out_of_area', 'unsupported_service'].includes(outcome) && bookableOpportunity === false
+    && requestKind !== 'existing_job_follow_up') return 'unsuitable';
+  return 'uncertain';
+}
+
+function freeze(row) {
+  if (row && typeof row === 'object' && !Object.isFrozen(row)) {
+    for (const item of Object.values(row)) freeze(item);
+    Object.freeze(row);
+  }
+  return row;
+}
+
+function unique(rows, key) {
+  const seen = new Map();
+  for (const row of list(rows)) {
+    check(id(row[key]));
+    if (seen.has(row[key])) check(isDeepStrictEqual(row, seen.get(row[key])));
+    else seen.set(row[key], row);
+  }
+  return [...seen.values()];
+}
+
+// The canonical reader links a specific issue to its request. Never infer this
+// from a caller number, name, time window, or similarity of plumbing problems.
+function intake(category, details, profile) {
+  check(categories.has(category));
+  if (flagged.has(category)) return check(details === null);
+  fields(details, ['requestId', 'issueRef', 'sourceRevision', 'jobRef', 'reason', 'intent', 'serviceArea', 'preferredTime', 'contactRef',
+    'contactStatus', 'eligibility', 'ownerId', 'backupOwnerId', 'dueAt', 'transferResult', 'saveStatus',
+    'bookingOperationKey', ...(Object.hasOwn(details, 'transferAttemptId') ? ['transferAttemptId'] : [])]);
+  const { requestId, issueRef, jobRef, reason, serviceArea, preferredTime, contactRef, contactStatus,
+    eligibility, ownerId, backupOwnerId, dueAt, transferResult, saveStatus, bookingOperationKey } = details;
+  check([requestId, issueRef, details.sourceRevision, reason, serviceArea, preferredTime, backupOwnerId].every(id)
+    && (category === 'service_request' ? ['service', 'estimate'].includes(details.intent) : details.intent === null)
+    && (ownerId === null || id(ownerId)) && ownerId !== backupOwnerId && time(dueAt)
+    && (category === 'existing_job' ? id(jobRef) : jobRef === null)
+    && ['confirmed', 'unknown', 'declined'].includes(contactStatus)
+    && (contactStatus === 'confirmed' ? id(contactRef) : contactRef === null)
+    && ['eligible', 'unknown', 'outside_area', 'unsupported'].includes(eligibility)
+    && (category !== 'service_request' || eligibility === 'eligible')
+    && (category !== 'unsuitable' || ['outside_area', 'unsupported'].includes(eligibility))
+    && ['none', 'failed', 'blocked', 'uncertain', 'pending_readback'].includes(transferResult)
+    && (transferResult === 'pending_readback' ? id(details.transferAttemptId) : details.transferAttemptId == null)
+    && ['none', 'failed', 'uncertain', 'pending_readback'].includes(saveStatus)
+    && (bookingOperationKey === null || (id(bookingOperationKey) && category === 'service_request' && saveStatus !== 'none'))
+    && (profile === 'launch_v1' || (transferResult === 'none' && saveStatus === 'none')));
+}
+
+function validateCalls(source, scope) {
+  const { startAt, endAt, periodId, observedAt } = source;
+  check(time(startAt) && time(endAt) && startAt < endAt && id(periodId) && id(source.lineRef)
+    && id(source.scheduleRef) && source.complete === true);
+  const calls = unique(source.calls, 'callId');
+  // The threshold connection itself may share the millisecond of the
+  // automatic Stop. The final review checks the independently read reason.
+  const atCountBoundary = scope.profile === 'free_test' && calls.length >= 25;
+  for (const call of calls) {
+    fields(call, ['scope', 'periodId', 'callId', 'evidenceId', 'connectedAt', 'connectedMs', 'category', 'details']);
+    check(isDeepStrictEqual(call.scope, scope) && call.periodId === periodId && id(call.evidenceId)
+      && time(call.connectedAt) && startAt <= call.connectedAt
+      && (call.connectedAt < endAt || (atCountBoundary && call.connectedAt === endAt))
+      && time(call.connectedMs) && call.connectedMs <= observedAt - call.connectedAt);
+    intake(call.category, call.details, scope.profile);
+  }
+  return calls.sort((a, b) => a.connectedAt - b.connectedAt || a.callId.localeCompare(b.callId));
+}
+
+function audit(row, action, at) {
+  return { evidenceId: row.evidenceId, source: row.source ?? 'call', actorId: row.actorId ?? null, action, at,
+    ...(row.appointmentRef ? { appointmentRef: row.appointmentRef } : {}) };
+}
+
+// Corrections are independently approved office records. They never rewrite
+// the captured call or the counted duration. A stale branch cannot win.
+function corrections(source, calls, entries) {
+  const { scope, periodId, observedAt } = source;
+  const evidence = new Set(calls.map(c => c.evidenceId));
+  check(evidence.size === calls.length);
+  check(isDeepStrictEqual(source.changeIds, entries.map(c => c.evidenceId)));
+  const byCall = new Map(calls.map(c => [c.callId, c]));
+  const office = [];
+  for (const call of calls) {
+    call.history = [audit(call, call.category, call.connectedAt)];
+    call.order = -1;
+  }
+  for (const row of entries) {
+    const common = ['scope', 'periodId', 'evidenceId', 'previous', 'actorId', 'source', 'at', 'action'];
+    check(!evidence.has(row.evidenceId) && isDeepStrictEqual(row.scope, scope) && row.periodId === periodId
+      && id(row.actorId) && id(row.previous) && time(row.at) && row.at <= observedAt
+      && ['office', 'customer_crm', 'customer_fsm'].includes(row.source));
+    evidence.add(row.evidenceId);
+    check(typeof row.action === 'string');
+    if (row.action !== 'reclassify') {
+      const extras = { correct_contact: ['contactRef'], assign: ['ownerId', 'backupOwnerId', 'dueAt'],
+        office_booking: ['appointmentRef'], cancelled: ['appointmentRef'], missed: ['appointmentRef'],
+        claim: [], close: [], unknown: [], reopen: [] };
+      check(Object.hasOwn(extras, row.action));
+      fields(row, [...common, 'requestId', ...extras[row.action]]);
+      check(id(row.requestId));
+      office.push({ change: row, at: row.at, order: evidence.size });
+      continue;
+    }
+    fields(row, [...common, 'callId', 'category', 'details']);
+    const call = byCall.get(row.callId);
+    check(call && row.previous === call.evidenceId && row.at >= call.connectedAt + call.connectedMs
+      && row.at >= call.history.at(-1).at);
+    intake(row.category, row.details, scope.profile);
+    // A spam decision cannot erase a pending effect or a no-contact choice.
+    // A separate confirmed-contact or ownership correction is required.
+    check(flagged.has(call.category) !== flagged.has(row.category));
+    const linked = call.details ?? row.details;
+    check(linked.transferResult === 'none' && linked.saveStatus === 'none' && linked.contactStatus !== 'declined');
+    if (call.original) check(isDeepStrictEqual(call.original, linked));
+    Object.assign(call, { category: row.category, details: row.details, evidenceId: row.evidenceId,
+      order: evidence.size, original: linked });
+    call.history.push(audit(row, row.category, row.at));
+  }
+  return office;
+}
+
+function groupCalls(calls, office) {
+  const requests = new Map(), issues = new Map(), attempts = new Set();
+  // A repeat can arrive after a staff correction. Replay both histories in
+  // order so that the new call cannot invalidate or silently undo the edit.
+  const events = calls.map(call => ({ call, at: call.history.at(-1).at, order: call.order })).concat(office);
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  for (const { call, change } of events) {
+    if (change) {
+      applyChange(requests.get(change.requestId), change);
+      continue;
+    }
+    const d = call.details;
+    if (!d) continue;
+    const { requestId, issueRef } = d;
+    check(!issues.has(issueRef) || issues.get(issueRef) === requestId);
+    issues.set(issueRef, requestId);
+    if (!requests.has(requestId)) {
+      // A repeat may arrive after the original deadline. Preserve that
+      // overdue work instead of granting a fresh callback window.
+      check(d.dueAt >= call.connectedAt);
+      requests.set(requestId, { ...d, transferResult: 'none', saveStatus: 'none', category: call.category, scope: call.scope,
+        callIds: [], history: [], claimedBy: null, bookingStatus: 'unconfirmed', state: 'open', arrivalTime: null });
+    }
+    const request = requests.get(requestId);
+    check(request.issueRef === issueRef && request.category === call.category && request.jobRef === d.jobRef
+      && request.reason === d.reason && request.serviceArea === d.serviceArea && request.eligibility === d.eligibility
+      && request.intent === d.intent && request.sourceRevision === d.sourceRevision
+      && request.ownerId === d.ownerId && request.backupOwnerId === d.backupOwnerId);
+    request.preferredTime = d.preferredTime;
+    if (request.state === 'closed') Object.assign(request, { state: 'unknown', claimedBy: null });
+    if (request.contactRef !== d.contactRef || request.contactStatus !== d.contactStatus) {
+      check(request.state !== 'booked');
+      request.contactStatus = [request.contactStatus, d.contactStatus].includes('declined') ? 'declined' : 'unknown';
+      request.contactRef = null;
+    }
+    if (d.transferResult !== 'none') {
+      check(request.transferResult === 'none');
+      request.transferResult = d.transferResult;
+      if (d.transferResult === 'pending_readback') {
+        check(!attempts.has(d.transferAttemptId));
+        attempts.add(d.transferAttemptId);
+        request.transferAttemptId = d.transferAttemptId;
+        request.transferCallId = call.callId;
+      }
+    }
+    if (d.saveStatus !== 'none') {
+      check(request.saveStatus === 'none' || request.bookingOperationKey === d.bookingOperationKey);
+      request.saveStatus = d.saveStatus;
+      request.bookingOperationKey = d.bookingOperationKey;
+    }
+    request.callIds.push(call.callId);
+    request.history.push(...call.history);
+    request.dueAt = Math.min(request.dueAt, d.dueAt);
+  }
+  return requests;
+}
+
+function applyChange(r, row) {
+  const last = r?.history.at(-1);
+  check(last && last.evidenceId === row.previous && last.at <= row.at);
+  if (row.action === 'correct_contact') {
+    check(id(row.contactRef) && row.contactRef !== r.contactRef && r.contactStatus !== 'declined' && r.state !== 'booked');
+    // A corrected contact invalidates the prior booking approval, even if
+    // the contact is later changed back to its original value.
+    Object.assign(r, { contactStatus: 'confirmed', contactRef: row.contactRef, sourceRevision: row.evidenceId });
+  } else if (row.action === 'claim') {
+    // Assignment identifies responsibility. Only an explicit acknowledgment
+    // by this request's current owner or backup establishes human receipt.
+    check(row.source === 'office' && r.claimedBy === null && [r.ownerId, r.backupOwnerId].includes(row.actorId)
+      && !['closed', 'booked'].includes(r.state));
+    r.claimedBy = row.actorId;
+  } else if (row.action === 'assign') {
+    check(id(row.ownerId) && id(row.backupOwnerId) && row.ownerId !== row.backupOwnerId && time(row.dueAt));
+    Object.assign(r, { ownerId: row.ownerId, backupOwnerId: row.backupOwnerId, dueAt: row.dueAt, claimedBy: null });
+  } else if (row.action === 'office_booking') {
+    check(row.source !== 'office' && r.category === 'service_request' && id(row.appointmentRef)
+      && r.saveStatus === 'none' && r.bookingStatus === 'unconfirmed');
+    Object.assign(r, { state: 'booked', bookingStatus: 'office', appointmentRef: row.appointmentRef,
+      appointmentSource: row.source });
+  } else if (inactiveBookings.has(row.action)) {
+    // The original system owns the reversal. Keep its visit identity spent:
+    // neither a cancellation nor a missed visit authorizes a replacement.
+    check(r.bookingStatus === 'office' && row.appointmentRef === r.appointmentRef
+      && row.source === r.appointmentSource);
+    Object.assign(r, { state: row.action, bookingStatus: row.action });
+  } else {
+    check(r.state !== 'booked' && (row.action !== 'reopen' || r.state !== 'open'));
+    r.state = { close: 'closed', unknown: 'unknown', reopen: 'open' }[row.action];
+    if (row.action === 'reopen') r.claimedBy = null;
+  }
+  r.history.push(audit(row, row.action, row.at));
+}
+
+function project(requests, at) {
+  const callbacks = [], existingJobs = [], unresolved = [], issues = [], appointments = new Set();
+  for (const r of requests.values()) {
+    const { requestId, ownerId, backupOwnerId, dueAt } = r;
+    const { evidenceId, source, at: updatedAt } = r.history.at(-1);
+    Object.assign(r, { evidenceId, evidenceSource: source, updatedAt });
+    if (r.appointmentRef) {
+      check(!appointments.has(r.appointmentRef));
+      appointments.add(r.appointmentRef);
+    }
+    const issue = kind => issues.push({ kind, requestId, ownerId, backupOwnerId, dueAt, evidenceId });
+    const failed = !['none', 'accepted'].includes(r.transferResult);
+    const uncertain = !['none', 'verified'].includes(r.saveStatus);
+    if (failed) issue('failed_transfer');
+    if (uncertain) issue('unverified_save');
+    if (r.state === 'booked' || (r.state === 'closed' && !uncertain)) {
+      r.nextStep = 'none';
+      continue;
+    }
+    if (!ownerId) issue('unassigned');
+    if (dueAt <= at) issue('overdue');
+    if (failed || uncertain || !ownerId || r.state === 'unknown' || inactiveBookings.has(r.bookingStatus)
+        || r.transferResult === 'accepted' || ['uncertain', 'unsuitable'].includes(r.category)) {
+      r.nextStep = 'review';
+      unresolved.push(r);
+    } else if (r.category === 'existing_job') {
+      r.nextStep = 'check_existing_job';
+      existingJobs.push(r);
+    } else if (r.contactStatus !== 'confirmed') {
+      r.nextStep = 'verify_contact';
+      unresolved.push(r);
+    } else {
+      r.nextStep = 'office_callback';
+      callbacks.push(r);
+    }
+  }
+  for (const queue of [callbacks, existingJobs, unresolved]) queue.sort((a, b) => a.dueAt - b.dueAt);
+  return { requests: [...requests.values()], callbacks, existingJobs, unresolved, issues };
+}
+
+function attachBookings(requests, calls, scope, rows, since, observedAt, source) {
+  const { isVerifiedBooking, isInstalledBooking } = require('./launch-appointment');
+  const byCall = new Map(calls.map(call => [call.callId, call]));
+  const seen = new Set();
+  let expires = Infinity;
+  for (const row of list(rows)) {
+    const r = requests.get(row.logicalRequestId);
+    check(isVerifiedBooking(row) && isInstalledBooking(row, source) && scopeKeys.every(key => scope[key] === row[key])
+      && r && r.bookingOperationKey === row.operationKey && r.ownerId === row.ownerId
+      && r.issueRef === row.issueRef && r.reason === row.serviceCode && r.intent === row.intent
+      && r.sourceRevision === row.sourceRevision
+      && r.contactStatus === 'confirmed' && r.contactRef === row.contactRef
+      && r.backupOwnerId === row.backupOwnerId && id(row.appointmentId) && !seen.has(row.operationKey)
+      && row.crmVerified && row.appointmentVerified && r.state === 'open'
+      && time(row.observedAt) && time(row.validUntil) && since <= row.observedAt && row.observedAt <= observedAt);
+    expires = Math.min(expires, row.validUntil);
+    seen.add(row.operationKey);
+    // An independently saved visit still needs a choice on this exact call.
+    // Keep the claim visible for the assigned office when the source ends
+    // too early or a transfer also has a claim on this request.
+    const call = byCall.get(row.callId);
+    if (call?.details?.requestId !== r.requestId || call.details.bookingOperationKey !== row.operationKey
+        || !time(row.selectedAtMs) || row.selectedAtMs < call.connectedAt
+        || row.selectedAtMs >= call.connectedAt + call.connectedMs || r.transferResult !== 'none') continue;
+    Object.assign(r, { saveStatus: 'verified', bookingStatus: 'verified_ai', state: 'booked',
+      appointmentRef: row.appointmentId });
+  }
+  return expires;
+}
+
+function attachTransfers(requests, calls, scope, rows, since, observedAt, source) {
+  const { isVerifiedTransfer } = require('./launch-transfer');
+  const byCall = new Map(calls.map(call => [call.callId, call]));
+  let expires = Infinity;
+  for (const row of list(rows)) {
+    const r = requests.get(row.requestId), call = byCall.get(row.callId);
+    check(r && call && isVerifiedTransfer(row, r, source) && scopeKeys.every(key => scope[key] === row[key])
+      && r.transferResult === 'pending_readback' && row.transferResult === 'accepted'
+      && row.transferAttemptId === r.transferAttemptId && r.transferCallId === row.callId
+      && time(row.observedAt) && time(row.validUntil) && since <= row.observedAt && row.observedAt <= observedAt
+      && [row.bridgedAt, row.acceptedAt].every(at => time(at) && call.connectedAt <= at
+        && at <= Math.min(row.observedAt, call.connectedAt + call.connectedMs)));
+    r.transferResult = 'accepted';
+    expires = Math.min(expires, row.validUntil);
+  }
+  return expires;
+}
+
+/** Read-only Development projection. The trusted host authenticates the office
+ * reader and pins the location. Only the independent office audit trail may
+ * supply corrections. No button, model field or caller can approve a change.
+ * A queue item is for human review, never authority for an outbound effect.
+ */
+function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, readBookings, readTransfers,
+  now = Date.now, timeoutMs = 5000 } = {}) {
+  fields(scope, scopeKeys);
+  check(scope.environment === 'development' && ['free_test', 'launch_v1'].includes(scope.profile)
+    && id(scope.companyId) && id(scope.locationId) && typeof readOffice === 'function'
+    && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
+  const pin = Object.freeze({ ...scope });
+
+  async function snapshot() {
+    const controller = new AbortController();
+    try {
+      let last = now(), validUntil = Infinity;
+      const end = last + timeoutMs;
+      function clock() {
+        const at = now();
+        check(time(at) && time(last) && time(end) && at >= last && at < end && at < validUntil);
+        return (last = at);
+      }
+      async function read(reader, keys) {
+        const since = clock();
+        const row = await bounded(() => reader(pin, controller.signal), Math.min(end, validUntil) - since);
+        fields(row, [...outerKeys, ...keys]);
+        check(row.access === 'approved' && isDeepStrictEqual(row.scope, pin) && time(row.observedAt)
+          && row.observedAt >= since && row.observedAt <= clock() && time(row.validUntil));
+        validUntil = Math.min(validUntil, row.validUntil);
+        clock();
+        return row;
+      }
+      async function readSource() {
+        const row = await read(readOffice, ['complete', 'startAt', 'endAt', 'lineRef', 'scheduleRef', 'calls', 'changeIds']);
+        return structuredClone({ ...row, calls: validateCalls(row, pin), changeIds: [...new Set(list(row.changeIds))] });
+      }
+      const source = await readSource();
+      const { periodId, startAt, endAt, lineRef, scheduleRef } = source;
+      const calls = structuredClone(source.calls);
+      async function readChanges() {
+        check(readApprovedChanges !== readOffice);
+        const approved = await read(readApprovedChanges, ['changes']);
+        check(approved.periodId === periodId);
+        return structuredClone(unique(approved.changes, 'evidenceId'));
+      }
+      const changes = source.changeIds.length ? await readChanges() : [];
+      const revision = createHash('sha256').update(JSON.stringify([calls, changes]));
+      const requests = groupCalls(calls, corrections(source, calls, changes));
+      const verifyBookings = readBookings && [...requests.values()].some(r => r.bookingOperationKey !== null);
+      if (verifyBookings) {
+        check(pin.profile === 'launch_v1' && readBookings !== readOffice && readBookings !== readApprovedChanges);
+        const since = clock();
+        const booked = await read(readBookings, ['bookings']);
+        check(booked.periodId === periodId);
+        validUntil = Math.min(validUntil,
+          attachBookings(requests, calls, pin, booked.bookings, since, booked.observedAt, source));
+      }
+      const verifyTransfers = readTransfers && [...requests.values()].some(r => r.transferResult === 'pending_readback');
+      if (verifyTransfers) {
+        check(pin.profile === 'launch_v1' && ![readOffice, readApprovedChanges, readBookings].includes(readTransfers));
+        const since = clock();
+        const result = await read(readTransfers, ['transfers']);
+        check(result.periodId === periodId);
+        validUntil = Math.min(validUntil,
+          attachTransfers(requests, calls, pin, result.transfers, since, result.observedAt, source));
+      }
+      // Re-read the live permission and source IDs after a slower evidence join.
+      if (verifyBookings || verifyTransfers || changes.length) {
+        if (changes.length && (verifyBookings || verifyTransfers)) check(isDeepStrictEqual(changes, await readChanges()));
+        const latest = await readSource();
+        check(isDeepStrictEqual({ ...source, observedAt: latest.observedAt, validUntil: latest.validUntil }, latest));
+      }
+      const asOf = clock();
+      const queues = project(requests, asOf);
+      const records = calls.map(({ callId, evidenceId, connectedAt, connectedMs, category, details, history }) =>
+        ({ callId, evidenceId, connectedAt, connectedMs, category, history,
+          reason: details?.reason ?? category, requestId: details?.requestId ?? null }));
+      const data = { scope: pin, periodId, startAt, endAt, lineRef, scheduleRef, calls: records,
+        flagged: records.filter(row => flagged.has(row.category)), ...queues };
+      const version = revision.update(JSON.stringify(data)).digest('hex');
+      const result = freeze({ ...data, asOf, observedAt: source.observedAt, validUntil, version });
+      clock();
+      receipts.set(result, isCurrent);
+      return result;
+    } catch { throw new Error('Office evidence requires review.'); }
+    finally { controller.abort(); }
+  }
+
+  async function isCurrent(prior) {
+    try {
+      const at = now();
+      if (receipts.get(prior) !== isCurrent || !time(at) || at < prior.asOf || at >= prior.validUntil) return false;
+      const fresh = await snapshot();
+      return fresh.asOf >= at && fresh.asOf < prior.validUntil && fresh.version === prior.version;
+    } catch { return false; }
+  }
+  return Object.freeze({ snapshot, isCurrent });
+}
+
+module.exports = { classifyOfficeCall, createOfficeFollowThrough, isOfficeSnapshot: value => receipts.has(value),
+  isCurrentOfficeSnapshot: async value => receipts.has(value) && receipts.get(value)(value) };

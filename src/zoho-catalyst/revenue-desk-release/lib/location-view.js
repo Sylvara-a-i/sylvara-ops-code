@@ -25,6 +25,8 @@ function handling(value) {
 
 function settings(option) {
   requireValid(Array.isArray(option?.services) && typeof option.callbackFallback === 'boolean');
+  const managed = Object.hasOwn(option, 'backupMinutes');
+  if (managed) requireValid(Number.isSafeInteger(option.backupMinutes) && option.backupMinutes > 0);
   const services = Array.from(option.services, service => `<li>${escape(service)}</li>`);
   return [
     ['New callers', handling(option.newCaller)],
@@ -32,6 +34,8 @@ function settings(option) {
     ['If staff cannot take a transfer', option.callbackFallback ? 'Offer an approved callback'
       : [option.newCaller, option.existingCaller].includes('warm_transfer') ? 'Hold for review' : 'Transfers off'],
     ['Hours', escape(option.hours)],
+    ...(managed ? [['Unclaimed request', 'Flag for backup after ' + option.backupMinutes
+      + (option.backupMinutes === 1 ? ' minute' : ' minutes')]] : []),
     ['Service area', escape(option.area)],
     ['Services', services.length ? `<ul>${services.join('')}</ul>` : 'None selected'],
   ];
@@ -61,6 +65,7 @@ function renderLocationView(view, formToken) {
     && [formToken, ruleVersion].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)));
   const presets = Array.from(options, settings);
   const active = presets[current];
+  requireValid(presets.every(preset => preset.length === active.length));
   const rows = active.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`);
   const choices = presets.map((preset, i) => i === current ? '' : review(preset, active, i, i === previous)).join('');
   return `<!doctype html>

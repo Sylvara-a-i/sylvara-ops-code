@@ -1,0 +1,139 @@
+'use strict';
+
+const { isDeepStrictEqual: same } = require('node:util');
+const { isCurrentSetup, isVerifiedSetup } = require('./launch-setup');
+const { isCurrentOfficeSnapshot, isOfficeSnapshot } = require('./office-follow-through');
+const { summarizeOffice } = require('./pilot-results-review');
+
+const shifts = new WeakMap();
+const minute = 60000;
+
+function check(ok) {
+  if (!ok) throw new Error('Managed office evidence requires review.');
+}
+
+async function current(plan, office) {
+  check(isVerifiedSetup(plan) && isOfficeSnapshot(office) && same(plan.scope, office.scope)
+    && office.lineRef === plan.coverage.mainRef && office.scheduleRef === plan.coverage.routeRef
+    && await isCurrentSetup(plan) && await isCurrentOfficeSnapshot(office) && await isCurrentSetup(plan));
+}
+
+// The office keeps the contact and the work. This read-only list directs a
+// human reviewer to one original record per exception, never to a new send.
+async function reviewOfficeShift(plan, office) {
+  await current(plan, office);
+  const groups = new Map();
+  const calls = new Map(office.calls.map(c => [c.callId, c.connectedAt]));
+  const attention = [];
+  const deadlines = new Map();
+  for (const issue of office.issues) {
+    if (!groups.has(issue.requestId)) groups.set(issue.requestId, new Set());
+    groups.get(issue.requestId).add(issue.kind);
+  }
+  for (const r of office.requests) {
+    const { requestId, ownerId, backupOwnerId, claimedBy } = r;
+    const start = Math.min(...r.callIds.map(id => calls.get(id)));
+    const dueAt = Math.min(r.dueAt, start + plan.dueMinutes * minute);
+    const alertAt = Math.min(dueAt, start + plan.backupMinutes * minute);
+    deadlines.set(requestId, { start, dueAt, alertAt });
+    const flags = groups.get(requestId) ?? new Set();
+    const active = r.nextStep !== 'none';
+    if (active && dueAt <= office.asOf) flags.add('overdue');
+    if (active && ownerId && !claimedBy && alertAt <= office.asOf) flags.add('unclaimed');
+    if (!flags.size) continue;
+    const escalate = !ownerId || flags.has('unclaimed') || flags.has('overdue');
+    attention.push(Object.freeze({ requestId, dueAt, flags: Object.freeze([...flags].sort()),
+      reviewer: escalate ? backupOwnerId : (claimedBy ?? ownerId) }));
+  }
+  attention.sort((a, b) => a.dueAt - b.dueAt || a.requestId.localeCompare(b.requestId));
+  const flagged = new Set(attention.map(row => row.requestId));
+  const sample = office.calls.find(c => c.category === 'service_request' && !flagged.has(c.requestId));
+  const summary = Object.freeze({ ...summarizeOffice(office),
+    overdue: attention.filter(row => row.flags.includes('overdue')).length });
+  const shift = Object.freeze({ attention: Object.freeze(attention), sampleCallId: sample?.callId ?? null,
+    summary, deliveryAuthorized: false });
+  shifts.set(shift, { plan, office, deadlines });
+  return shift;
+}
+
+function followThrough(start, end, id, late) {
+  const before = shifts.get(start), after = shifts.get(end);
+  const request = before.office.requests.find(r => r.requestId === id);
+  const updated = after.office.requests.find(r => r.requestId === id);
+  const item = start.attention.find(row => row.requestId === id);
+  check(request && updated && item && item.flags.includes('unclaimed') && item.flags.includes('overdue') === late
+    && request.ownerId === before.plan.ownerId && item.reviewer === before.plan.backupOwnerId
+    && before.office.periodId === after.office.periodId && before.office.asOf < after.office.asOf
+    && before.plan.revision.ruleVersion === after.plan.revision.ruleVersion
+    && before.plan.activationReference === after.plan.activationReference
+    && same(request.callIds, updated.callIds) && request.issueRef === updated.issueRef
+    && same(before.deadlines.get(id), after.deadlines.get(id))
+    && same(request.history, updated.history.slice(0, request.history.length)));
+  // A resolution or assignment alone cannot prove that the backup saw it.
+  const [claim, closed, ...other] = updated.history.slice(request.history.length);
+  check(claim?.action === 'claim' && claim.actorId === item.reviewer && claim.at >= before.office.asOf
+    && updated.claimedBy === item.reviewer && other.length === 0);
+  if (late) {
+    check(closed?.action === 'close' && closed.actorId === item.reviewer && closed.source === 'office'
+      && updated.state === 'closed' && updated.nextStep === 'none');
+  } else {
+    check(!closed && claim.at < item.dueAt && !end.attention.some(row => row.requestId === id));
+  }
+  return updated;
+}
+
+// Historical snapshots establish sequence only. Only the newly read
+// observation supplies counts for the owner's period. Never add the rehearsal
+// to the totals or infer success from an empty or not-yet-due queue.
+async function reviewBackupChange({ missed, resolved, requestId, retest, acknowledged, trialRequestId, next }) {
+  const history = [missed, resolved, retest, acknowledged, next].map(value => shifts.get(value));
+  const [first, recovery, trial, receipt, later] = history;
+  check(history.every(step => step && same(first.plan.scope, step.plan.scope)
+    && first.plan.revision.catalog === step.plan.revision.catalog
+    && first.plan.activationReference === step.plan.activationReference));
+  const previous = first.plan, revised = trial.plan;
+  const original = followThrough(missed, resolved, requestId, true);
+  const exercise = followThrough(retest, acknowledged, trialRequestId, false);
+  check(original.requestId !== exercise.requestId && original.issueRef !== exercise.issueRef
+    && revised.revision.previous === previous.revision.ruleVersion && revised.backupMinutes < previous.backupMinutes
+    && revised.revision.at >= recovery.office.asOf && revised.effectiveAt <= trial.deadlines.get(trialRequestId).start
+    && revised.revision.ruleVersion === later.plan.revision.ruleVersion && later.office.asOf > receipt.office.asOf
+    && trial.office.requests.length === 1 && new Set([first, trial, later].map(step => step.office.periodId)).size === 3);
+  // Include flagged calls without a request. A rehearsal can never be
+  // counted in the subsequent owner review, even after reclassification.
+  const rehearsal = [...trial.office.calls, ...receipt.office.calls].map(c => c.callId);
+  const priorCalls = new Set([...original.callIds, ...rehearsal]);
+  check(!rehearsal.some(call => original.callIds.includes(call))
+    && later.office.calls.every(c => !priorCalls.has(c.callId))
+    && later.office.requests.every(r => r.requestId !== requestId && r.requestId !== trialRequestId
+      && r.issueRef !== original.issueRef && r.issueRef !== exercise.issueRef));
+  await current(later.plan, later.office);
+
+  let reviewed = 0, missedAgain = 0;
+  for (const request of later.office.requests) {
+    const { start, dueAt } = later.deadlines.get(request.requestId);
+    if (start <= receipt.office.asOf || dueAt > later.office.asOf || request.category !== 'service_request'
+      || request.bookingStatus === 'verified_ai' || request.transferResult === 'accepted') continue;
+    reviewed++;
+    // Assignment, reopening and a new call after closure release the old
+    // claim. The first acknowledgment in the history can belong to a prior
+    // shift. Only the current claim or a still-effective resolution qualifies.
+    const claim = request.claimedBy && request.history.findLast(row => row.action === 'claim');
+    const action = request.history.findLast(row => ['close', 'assign', 'reopen', 'office_booking'].includes(row.action));
+    const received = claim && claim.actorId === request.claimedBy && claim.at < dueAt;
+    const resolvedInTime = request.state === 'closed' && action?.action === 'close'
+      && action.source === 'office' && action.at < dueAt;
+    // A later staff booking can resolve the job without meeting the original
+    // response deadline. A subsequent cancellation keeps its own outcome.
+    const bookedInTime = action?.action === 'office_booking' && action.at < dueAt;
+    if (!received && !resolvedInTime && !bookedInTime) missedAgain++;
+  }
+  const recurrence = missedAgain ? 'repeated' : reviewed ? 'none_in_reviewed_requests' : 'insufficient_evidence';
+  return Object.freeze({ finding: 'unclaimed_at_deadline', recovery: 'backup_claimed_and_closed',
+    change: Object.freeze({ priorMinutes: previous.backupMinutes, backupMinutes: revised.backupMinutes }),
+    retest: 'backup_claimed_before_deadline', recurrence, reviewed, missedAgain, summary: next.summary,
+    nextStep: missedAgain || next.attention.length ? 'investigate_with_office' : 'continue_business_day_review',
+    deliveryAuthorized: false });
+}
+
+module.exports = { reviewOfficeShift, reviewBackupChange };

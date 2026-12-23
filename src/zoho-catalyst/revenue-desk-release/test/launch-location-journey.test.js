@@ -1,0 +1,210 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { createLaunchAppointment } = require('../lib/launch-appointment');
+const { createOfficeFollowThrough } = require('../lib/office-follow-through');
+const { summarizeOffice } = require('../lib/pilot-results-review');
+const { appointmentFixture, appointmentDatabase } = require('./helpers/launch-appointment');
+const { locationFixture } = require('./helpers/launch-setup');
+const { officeFixture, THURSDAY } = require('./helpers/office-follow-through');
+
+async function location(t, companyId, origin, intent, open = appointmentFixture, decisionAt = THURSDAY + 60000) {
+  let at = decisionAt;
+  const site = locationFixture({ companyId, now: () => at });
+  const setup = await site.verify();
+  const connectedAt = at - 44000;
+  const pair = open({ ...setup.appointments, coverage: setup.coverage, origin, intent, nowMs: at, connectedAtMs: connectedAt });
+  if (open === appointmentFixture) t.after(pair.close);
+  const make = (plan = setup) => createLaunchAppointment({ ...pair.config, setup: plan });
+  const flow = make();
+  const office = officeFixture({ scope: setup.scope, requestId: pair.request.logicalRequestId, now: () => at });
+  Object.assign(office.source, { lineRef: setup.coverage.mainRef, scheduleRef: setup.coverage.routeRef });
+  const readBookings = async () => {
+    const current = await flow.reconcile(pair.request);
+    return { scope: setup.scope, periodId: office.source.periodId, access: 'approved',
+      observedAt: at, validUntil: at + 30000, bookings: current.outcome === 'booked' ? [current] : [] };
+  };
+  const view = createOfficeFollowThrough({ ...office.config, readBookings });
+  function link(result) {
+    at += 100;
+    pair.clock.now = at;
+    pair.endCall();
+    const [call] = office.source.calls;
+    Object.assign(call, { connectedAt, connectedMs: at - connectedAt });
+    Object.assign(call.details, { intent, issueRef: pair.review.issueRef, reason: pair.review.serviceCode,
+      bookingOperationKey: result.operationKey, saveStatus: 'pending_readback' });
+  }
+  return { site, setup, pair, make, flow, view, office, link, readBookings,
+    advance(ms) { at += ms; pair.clock.now = at; } };
+}
+
+test('the same release supports both paid origins and preserves a confirmed estimate as an estimate', async t => {
+  const a = await location(t, 'first-company', 'direct_paid', 'service');
+  const b = await location(t, 'second-company', 'reviewed_free_test', 'estimate');
+  const booked = [];
+  for (const shop of [a, b]) {
+    const { pair, flow, setup } = shop;
+    const offer = await flow.offer(pair.request);
+    assert.equal(offer.outcome, 'offered');
+    assert.equal(offer.validUntil, setup.validUntil);
+    const choice = pair.selection(offer);
+    const result = await flow.select(choice);
+    assert.equal(result.outcome, 'booked');
+    assert.equal(result.intent, pair.review.intent);
+    assert.equal(result.runtimeAuthority, false);
+    assert.equal((await flow.select(choice)).appointmentId, result.appointmentId);
+    shop.link(result);
+    const view = await shop.view.snapshot();
+    assert.equal(view.requests[0].appointmentRef, result.appointmentId);
+    assert.equal(view.requests[0].intent, result.intent);
+    assert.equal(summarizeOffice(view).verifiedAiBookings, 1);
+    assert.equal(summarizeOffice(view).paidJobs, null);
+    assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+    booked.push(result);
+  }
+  assert.notEqual(booked[0].operationKey, booked[1].operationKey);
+  assert.equal(b.pair.job().data.status, 'estimate_visit_booked');
+  assert.throws(() => a.make(b.setup));
+  assert.throws(() => a.make({ ...a.setup }));
+  const crossed = createOfficeFollowThrough({ ...a.office.config, readBookings: b.readBookings });
+  await assert.rejects(crossed.snapshot(), /requires review/);
+  a.site.release.permission = 'withdrawn';
+  const held = await a.view.snapshot();
+  assert.equal(summarizeOffice(held).verifiedAiBookings, 0);
+  assert.equal(summarizeOffice(held).unverifiedSaves, 1);
+  assert.equal(summarizeOffice(await b.view.snapshot()).verifiedAiBookings, 1);
+  assert.equal(a.pair.calls.reserve, 1);
+});
+
+test('simultaneous companies can claim the same local job and slot keys without sharing a calendar or report', async t => {
+  const open = appointmentDatabase(t);
+  const shops = await Promise.all([
+    location(t, 'first-company', 'direct_paid', 'service', open),
+    location(t, 'second-company', 'reviewed_free_test', 'service', open),
+  ]);
+  const [a, b] = shops;
+  assert.notEqual(a.setup.coverage.mainRef, b.setup.coverage.mainRef);
+  assert.notEqual(a.setup.coverage.numberRef, b.setup.coverage.numberRef);
+  assert.deepEqual(a.pair.request, b.pair.request);
+  assert.deepEqual(a.pair.review.subject, b.pair.review.subject);
+  const offers = await Promise.all(shops.map(s => s.flow.offer(s.pair.request)));
+  assert.equal(offers[0].slotId, offers[1].slotId);
+  assert.notEqual(offers[0].offerId, offers[1].offerId);
+  const choices = shops.map((s, i) => s.pair.selection(offers[i]));
+  const results = await Promise.all(shops.map((s, i) => s.flow.select(choices[i])));
+  assert.notEqual(results[0].appointmentId, results[1].appointmentId);
+  for (const [i, s] of shops.entries()) {
+    assert.equal(results[i].outcome, 'booked');
+    assert.equal((await s.flow.select(choices[i])).appointmentId, results[i].appointmentId);
+    assert.equal(s.pair.job().data.booking.appointmentId, results[i].appointmentId);
+    s.link(results[i]);
+  }
+  const [first, second] = await Promise.all(shops.map(s => s.view.snapshot()));
+  assert.equal(first.requests[0].appointmentRef, results[0].appointmentId);
+  assert.equal(second.requests[0].appointmentRef, results[1].appointmentId);
+  a.site.release.permission = 'withdrawn';
+  const [held, unchanged] = await Promise.all(shops.map(s => s.view.snapshot()));
+  assert.equal(summarizeOffice(held).unverifiedSaves, 1);
+  assert.equal(unchanged.version, second.version);
+  assert.equal(summarizeOffice(unchanged).verifiedAiBookings, 1);
+  for (const s of shops) assert.deepEqual(s.pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+});
+
+test('a call received before closing cannot use an after-hours booking even when the choice would be later', async t => {
+  const shop = await location(t, 'first-company', 'direct_paid', 'service', appointmentFixture, THURSDAY + 30000);
+  const result = await shop.flow.offer(shop.pair.request);
+  assert.equal(result.outcome, 'office_review');
+  assert.equal(result.offerId, undefined);
+  assert.deepEqual(shop.pair.calls, { insertClaim: 0, reserve: 0, saveJob: 0 });
+});
+
+test('an installed appointment requires a distinct admission on the same line, call and release', async t => {
+  for (const mutate of [
+    a => { a.status = 'offered'; }, a => { a.admittedAtMs++; },
+    a => { a.callId = 'other'; }, a => { a.evidence.call.path.reverse(); },
+    a => { a.evidence.callRef = a.evidence.call.callRef = 'e'.repeat(64); },
+    a => { a.evidence.route.verifiedMode = 'AlwaysOn'; },
+    a => { a.evidence.route.activeSince = a.admittedAtMs - 3000; },
+    a => { a.evidence.call.simultaneousCalls = 3; },
+  ]) {
+    const { pair, flow } = await location(t, 'first-company', 'direct_paid', 'service');
+    const offer = await flow.offer(pair.request);
+    assert.equal(offer.outcome, 'offered');
+    mutate(pair.admission);
+    assert.equal((await flow.offer(pair.request)).outcome, 'office_review');
+    const result = await flow.select(pair.selection(offer));
+    assert.equal(result.outcome, 'office_review');
+    assert.equal(result.startMs, null);
+    assert.deepEqual(pair.calls, { insertClaim: 0, reserve: 0, saveJob: 0 });
+  }
+});
+
+test('a handoff during final admission readback retains both saved records without a live confirmation', async t => {
+  const { pair, make } = await location(t, 'first-company', 'direct_paid', 'service');
+  const read = pair.config.adapter.readAdmission;
+  let transferred = false;
+  pair.config.adapter.readAdmission = (...args) => {
+    if (pair.calls.saveJob && !transferred) transferred = pair.recordEffect('handoff');
+    return read(...args);
+  };
+  const flow = make();
+  const choice = pair.selection(await flow.offer(pair.request));
+  const result = await flow.select(choice);
+  assert.equal(transferred, true);
+  assert.equal(result.outcome, 'reconcile');
+  assert.equal(result.startMs, null);
+  assert.equal(pair.visit().data.appointmentId, pair.job().data.booking.appointmentId);
+  assert.equal((await flow.reconcile(pair.request)).outcome, 'reconcile');
+  assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+});
+
+test('a superseded or expired location is held before any allocation or calendar write', async t => {
+  for (const change of ['expiry', 'new_rule', 'during_selection', 'during_save']) {
+    const shop = await location(t, 'first-company', 'direct_paid', 'service');
+    const { site, pair } = shop;
+    const offer = await shop.flow.offer(pair.request);
+    const choice = pair.selection(offer);
+    if (change === 'expiry') shop.advance(5000);
+    if (change === 'new_rule') {
+      await site.choose(1);
+      site.accept();
+    }
+    if (change.startsWith('during')) {
+      const key = change === 'during_selection' ? 'readSelection' : 'saveJob';
+      const original = pair.config.adapter[key];
+      pair.config.adapter[key] = (...args) => {
+        const response = original(...args);
+        site.release.permission = 'withdrawn';
+        return response;
+      };
+    }
+    const result = await shop.make().select(choice);
+    assert.notEqual(result.outcome, 'booked');
+    assert.equal(result.crmVerified, false);
+    const attempts = change === 'during_save' ? 1 : 0;
+    assert.deepEqual(pair.calls, { insertClaim: attempts, reserve: attempts, saveJob: attempts });
+    if (attempts) {
+      assert.equal(result.outcome, 'reconcile');
+      assert.equal((await shop.make().reconcile(pair.request)).outcome, 'reconcile');
+      assert.equal(pair.calls.reserve, 1);
+    }
+  }
+});
+
+test('an unverified CRM save reaches the office once, without a promised time or second create', async t => {
+  const shop = await location(t, 'first-company', 'direct_paid', 'service');
+  const { pair } = shop;
+  const offer = await shop.flow.offer(pair.request);
+  pair.config.adapter.saveJob = () => { throw new Error('uncertain'); };
+  const result = await shop.make().select(pair.selection(offer));
+  assert.equal(result.outcome, 'reconcile');
+  assert.equal(result.startMs, null);
+  shop.link(result);
+  const view = await shop.view.snapshot();
+  assert.equal(view.unresolved[0].nextStep, 'review');
+  assert.equal(view.unresolved[0].ownerId, shop.setup.ownerId);
+  assert.equal(summarizeOffice(view).unverifiedSaves, 1);
+  assert.equal(summarizeOffice(view).verifiedAiBookings, 0);
+  assert.equal(pair.calls.reserve, 1);
+});

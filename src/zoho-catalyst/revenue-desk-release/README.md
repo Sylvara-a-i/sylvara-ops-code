@@ -33,6 +33,86 @@ cannot overwrite it. Restore the previous choice as a new version. Verify
 the other location and the released policy stayed unchanged. Revoke access
 and confirm the draft is unavailable. Do not dial, transfer or send.
 
+### Assisted office and paid appointment checks
+
+These are Development checks. No carrier route, calendar, CRM writer,
+reader identity, notification or billing action is installed by this package.
+Use the [current acceptance criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
+before evaluating either workflow. An isolated pairing exercise cannot
+establish an installed service.
+
+**Assisted test.** Build the [office list](lib/office-follow-through.js)
+from the complete authenticated call and change histories. Keep contact
+details in their approved source. Group calls by confirmed issue and
+request identity. Corrections and spam review do not change the count or
+duration of accepted connections. Keep work without a confirmed contact
+in the review queue. Office-recorded bookings are staff outcomes only.
+
+For the [Results Review](lib/pilot-results-review.js), use the existing
+reconciled Analytics input and outcome reader. Independently read the
+approved scope, original route and recipient references, activation, stop,
+settlement, restoration and selected report revision. Supply the protected
+[delivery snapshot reader](../revenue-desk-analytics/tools/create-report-delivery-readers.js)
+for the original Deal. Keep the CRM configuration label separate from the
+runtime version ID. Match every connected call, including any already in
+flight, and hold on recipient, evidence or report drift. Absent restoration
+or an unverified destination keeps the review on hold. A review can never
+send the report or activate a paid plan.
+
+**Paid Launch.** Use [one verified setup](lib/launch-setup.js) per location.
+The same approved revision supplies [coverage](lib/launch-coverage.js),
+routine visit windows, transfer rules, office owners and backup deadlines.
+Run the original service through its own qualification for each mode.
+A coverage decision still needs a separate admission. Confirm that staff
+pickup, simultaneous calls, closing boundaries and restoration behave as
+approved before routing anything.
+
+1. Bind [one appointment pair](lib/launch-appointment.js) to the original
+   company, location, active paid acceptance and immutable request. The
+   installed path needs independent call and admission readers. Verify
+   coverage at admission and current authority at every write. Only a
+   current explicit choice for a rechecked slot may enter the durable claim.
+2. Enforce a unique claim per request, an atomic slot and interval capacity
+   check, and a conditional CRM change against the original job version.
+   Each write must exclude a competing handoff, ended call and changed
+   selection. Enforce the exclusive `notAfterMs` deadline at the receiver.
+   A timeout in the calling process cannot cancel a remote commit. Condition
+   the job patch on the original scheduled visit still matching the proposed
+   booking. If the chosen systems cannot guarantee those conditions,
+   leave booking disabled and retain office review. Never emulate an atomic
+   save with a read followed by an unconditional create.
+3. Confirm the same appointment around the independent CRM read. A booked
+   estimate is still an estimate. After a timeout or partial save keep all
+   original references. Use read-only reconciliation against that claim.
+   Do not replay a create, overwrite staff edits or cancel an uncertain save.
+4. Check [human acceptance and carrier bridge](lib/launch-transfer.js)
+   against the exact call, destination and schedule. An accepted transfer
+   does not establish a booking. Keep contradictory results open for one
+   assigned reviewer.
+5. At the agreed [office check](lib/managed-office-review.js), inspect
+   overdue or unclaimed work, failed transfers, unverified saves and an
+   ordinary call. The assigned office handles callbacks. Review the cause,
+   approved change, retest and recurrence with the owner. No automated
+   escalation, collection or revenue attribution follows from these views.
+
+**Development smoke test.** Use fictional records only and keep external
+actions disabled. Rehearse the [assisted journey](test/assisted-office-journey.test.js)
+by both limits. Check one corrected request across two calls, an existing
+visit and a spam flag. Confirm duplicates add no usage and missing original
+line evidence holds the review. Exercise [both paid origins](test/launch-location-journey.test.js)
+at once with equal local job and slot IDs on different lines. Verify one
+visit and one linked job per company, no confirmation after a conflicting
+save and no change to the second company when the first loses permission.
+Rehearse a missed callback and [backup review](test/managed-office-review.test.js).
+Before any real use repeat the applicable checks with separately authorized,
+independently observed provider evidence.
+
+**Containment.** Stop the affected admission or write path, preserve
+unresolved records and verify the previous approved configuration and
+original line behavior. Keep the alternate destination available until
+restoration is confirmed. Recheck the other company independently. Resume
+only after the office reconciles outcomes and the required approvals hold.
+
 ### First paid Launch office decisions
 
 [The Development policy](lib/launch-office-policy.js) implements the private
