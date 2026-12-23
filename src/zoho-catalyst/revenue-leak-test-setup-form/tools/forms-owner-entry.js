@@ -74,10 +74,14 @@ function bindOwnerForm(config, pins) {
     // second entry for this prefill. A second page is itself a conflict.
     const request = {
       search: { conditions: [{ api_name: map.prefillId, operator: "equals", value: prefillId }] },
-      fields: [...fields], page: 1, limit: 2,
+      fields: [...fields], page: 1, limit: 2, status: "submitted",
     };
     const { records, info } = success(await read(() => reader.searchRecords(form.id, request)));
-    requireEvidence(info?.page === 1 && info.limit === 2 && info.has_more === false &&
+    // Save and Resume drafts can have a record ID. Require the owner response
+    // to confirm the submitted partition before comparing entry evidence.
+    requireEvidence(info && Object.getPrototypeOf(info) === Object.prototype &&
+      Object.hasOwn(info, "status") && info.status === "submitted" &&
+      info.page === 1 && info.limit === 2 && info.has_more === false &&
       Array.isArray(records) && records.length === 1);
     const row = records[0];
     requireEvidence(validId(row?.id) && Object.getPrototypeOf(row) === Object.prototype &&

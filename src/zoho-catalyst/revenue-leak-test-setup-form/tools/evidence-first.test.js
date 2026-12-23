@@ -154,7 +154,7 @@ function fixture(t, project = row => row, reviewer, singleUseOptions) {
       .update(JSON.stringify(["21001", "987654", "21002", "/synthetic/attachment.png"])).digest("hex"),
   }] };
   const results = { status: "success", code: "SUCCESS",
-    data: { info: { page: 1, limit: 2, has_more: false }, records: [entry] } };
+    data: { info: { page: 1, limit: 2, has_more: false, status: "submitted" }, records: [entry] } };
   let ownerReads = 0, effects = 0;
   const forbidden = () => { effects++; throw new Error("Forbidden effect"); };
   const proofStore = createVerificationProofStore(adapter, config, { now });
@@ -189,7 +189,7 @@ function fixture(t, project = row => row, reviewer, singleUseOptions) {
         search: { conditions: [{ api_name: "SingleLine2", operator: "equals", value: projectionId }] },
         fields: ["UniqueId", "SingleLine2", "SingleLine3", ...CLIENT_KEYS.map(key => aliases[key]),
           "SyntheticSignature", "ADDED_TIME", "MODIFIED_TIME"],
-        page: 1, limit: 2,
+        page: 1, limit: 2, status: "submitted",
       });
       return results;
     },
@@ -508,6 +508,10 @@ for (const [name, change] of Object.entries({
 for (const [name, change] of Object.entries({
   "missing independent reader": f => f.deps.nativeReader.searchRecords = undefined,
   "incomplete search": f => f.results.data.info.has_more = true,
+  "partially saved draft": f => f.results.data.info.status = "partially_saved",
+  "absent submission status": f => delete f.results.data.info.status,
+  "malformed submission status": f => f.results.data.info.status = ["submitted"],
+  "unknown submission status": f => f.results.data.info.status = "pending",
   "missing page markers": f => delete f.results.data.info,
   "wrong response page": f => f.results.data.info.page = 2,
   "truncated page size": f => f.results.data.info.limit = 1,
