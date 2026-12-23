@@ -271,7 +271,9 @@ async function reviewPilotResults(office, report, { readClosure, readOutcomes, r
       clock(), closure, office, input);
     expires = Math.min(expires, expiresAt);
     clock();
-    requireEvidence(await isCurrentOfficeSnapshot(office) && isDeepStrictEqual(closure, await read())
+    // A dispatcher can resolve a callback while restoration is being read.
+    // Check the office revision last so stale totals cannot leave this review.
+    requireEvidence(isDeepStrictEqual(closure, await read()) && await isCurrentOfficeSnapshot(office)
       && isDeepStrictEqual(input, pinnedInput));
     const comparison = compare(office, closure.comparison);
     const result = { totals, comparison, stopReason: input.deployment.STOP_REASON,

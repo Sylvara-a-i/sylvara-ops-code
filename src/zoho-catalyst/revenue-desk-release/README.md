@@ -48,6 +48,36 @@ request identity. Corrections and spam review do not change the count or
 duration of accepted connections. Keep work without a confirmed contact
 in the review queue. Office-recorded bookings are staff outcomes only.
 
+**Office actions.** Bind [one office record](lib/office-actions.js) with
+`createOfficeFollowThrough(...).actions(...)` in the authenticated host.
+Pin the company, location, period and request or flagged call server-side.
+Read the current office grant and session-bound form token on each use.
+`open()` returns the allowed actions and the form revision. Accept only
+`action`, `version` and `formToken` on `save()`. The owner or backup can
+claim work. Only the claimant can resolve an ordinary callback. Keep
+unverified saves and transfers with the original reviewer. To restore a
+flagged call, read the approved correction against the exact original
+evidence. Preserve the review reference and the initial classification.
+
+Mount the [inline control](lib/office-control.js) only inside that record.
+Use `createOfficeControl({ origin, actions })` with the host's exact HTTPS
+origin. Place `await control.render(snapshot)` next to the chosen item from
+the same office reader. An empty fragment leaves the record read-only.
+Use a private, non-cached page, disallow framing and external form targets,
+and keep the original same-origin header. Pass the method, origin, content
+type and raw body to `control.submit` on the same authenticated record.
+Show the returned message in the record's status region. Redirect to a
+fresh read after success to avoid resubmitting the form on reload.
+
+Require a single conditional append that checks the office grant, period
+revision, predecessor, applicable review and exclusive deadline together.
+If the host cannot enforce these conditions, keep actions disabled.
+Independently read the complete history before showing a save as confirmed.
+Refresh a stale form. After an unconfirmed save, suspend changes for that
+record and reconcile the existing event before accepting another action.
+To roll back, unbind the writer and retain the read-only history. Correct
+an outcome with a reviewed event. Never delete the earlier evidence.
+
 For the [Results Review](lib/pilot-results-review.js), use the existing
 reconciled Analytics input and outcome reader. Independently read the
 approved scope, original route and recipient references, activation, stop,
@@ -55,7 +85,10 @@ settlement, restoration and selected report revision. Supply the protected
 [delivery snapshot reader](../revenue-desk-analytics/tools/create-report-delivery-readers.js)
 for the original Deal. Keep the CRM configuration label separate from the
 runtime version ID. Match every connected call, including any already in
-flight, and hold on recipient, evidence or report drift. Absent restoration
+flight, and hold on recipient, evidence or report drift. Recheck the office
+revision after the last restoration read. If a dispatcher resolved a
+callback during the review, refresh the evidence and recompute the totals.
+Closing a request alone cannot establish a completed call. Absent restoration
 or an unverified destination keeps the review on hold. A review can never
 send the report or activate a paid plan.
 
@@ -119,6 +152,10 @@ by both limits. Check one corrected request across two calls, an existing
 visit and a spam flag. Compare each scoped call key and duration with the
 raw usage projection before and after replay. Confirm no billable minutes
 or charges, and hold the review on missing original line evidence.
+Use [two office sessions](test/office-actions.test.js) to compete for one
+request, revoke access during a save and lose a reply. Confirm that only
+one claim persists. Restore a reviewed flag and verify unchanged usage,
+the original call and the review reference. No action places a callback.
 Exercise [both paid origins](test/launch-location-journey.test.js)
 at once with equal local job and slot IDs on different lines. Verify one
 visit and one linked job per company, no confirmation after a conflicting

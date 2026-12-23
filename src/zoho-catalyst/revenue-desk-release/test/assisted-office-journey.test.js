@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { installOfflineGuard } = require('./helpers/offline-guard');
 const guard = installOfflineGuard();
 const { assistedOfficeJourney } = require('./helpers/assisted-office-journey');
+const { createOfficeFollowThrough } = require('../lib/office-follow-through');
 const { reviewPilotResults, summarizeOffice } = require('../lib/pilot-results-review');
 const { projectRawUsageEvidence } = require(
   '../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/raw-usage-evidence');
@@ -49,6 +50,52 @@ function checkUsage({ activation, fixture, input }, office, summary) {
   }
   assert.equal(usage.calls.reduce((ms, call) => ms + call.durationMs, 0), summary.connectedMs);
   return usage;
+}
+
+async function resolveCorrectedCallback(journey, office, summary, usage) {
+  const { f, fixture: { now, runtime } } = journey;
+  const [original] = office.callbacks;
+  const { requestId: id, ownerId: actorId } = original;
+  const calls = structuredClone(f.source.calls);
+  const changes = structuredClone(f.changes);
+  const actions = createOfficeFollowThrough(f.config).actions({
+    periodId: office.periodId, kind: 'request', id,
+    authorize: async target => ({ target, actorId, access: 'office_update',
+      formToken: 'd'.repeat(64), observedAt: now(), validUntil: now() + 30000 }),
+    async append({ target, expectedVersion, next, deadline }, signal) {
+      const current = await f.snapshot();
+      const request = current.requests.find(row => row.requestId === id);
+      if (signal.aborted || now() >= deadline || current.version !== expectedVersion
+          || target.periodId !== office.periodId || target.id !== id || next.requestId !== id
+          || next.previous !== request?.evidenceId || f.source.changeIds.includes(next.evidenceId)) return false;
+      f.changes.push(next);
+      f.source.changeIds.push(next.evidenceId);
+      return true;
+    },
+  });
+  for (const action of ['claim', 'close']) {
+    const { status, actions: allowed, formToken, version } = await actions.open();
+    assert.equal(status, 'ready');
+    assert.ok(allowed.includes(action));
+    assert.equal((await actions.save({ formToken, version, action })).status, 'saved');
+  }
+  const closed = await f.snapshot();
+  const request = closed.requests.find(row => row.requestId === id);
+  assert.deepEqual(f.source.calls, calls);
+  assert.deepEqual(f.changes.slice(0, -2), changes);
+  assert.deepEqual(request.callIds, original.callIds);
+  assert.equal(request.contactRef, original.contactRef);
+  assert.deepEqual(request.history.slice(0, -2), original.history);
+  assert.deepEqual(request.history.slice(-2).map(row => [row.action, row.actorId]), [['claim', actorId], ['close', actorId]]);
+  assert.equal(request.state, 'closed');
+  assert.equal(request.nextStep, 'none');
+  assert.equal(closed.callbacks.length, 0);
+  const after = summarizeOffice(closed);
+  assert.deepEqual(after, { ...summary, openCallbacks: 0, closedWithoutBooking: 1 });
+  assert.equal(after.paidJobs, null);
+  assert.equal(after.collections, null);
+  assert.deepEqual(checkUsage(journey, closed, after), usage);
+  assert.equal(runtime.mailAccesses, 0);
 }
 
 for (const mode of ['elapsed', 'count']) {
@@ -120,5 +167,6 @@ for (const mode of ['elapsed', 'count']) {
       } }), /Results Review requires reconciliation/);
       assert.equal(attempts, 1);
     } finally { budget.close(); }
+    if (mode === 'elapsed') await resolveCorrectedCallback(journey, office, summary, usage);
   });
 }

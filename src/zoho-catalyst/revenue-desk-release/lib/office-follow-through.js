@@ -114,6 +114,7 @@ function validateCalls(source, scope) {
 
 function audit(row, action, at) {
   return { evidenceId: row.evidenceId, source: row.source ?? 'call', actorId: row.actorId ?? null, action, at,
+    ...(row.reviewId ? { reviewId: row.reviewId } : {}),
     ...(row.appointmentRef ? { appointmentRef: row.appointmentRef } : {}) };
 }
 
@@ -157,7 +158,9 @@ function corrections(source, calls, entries) {
       office.push({ change: row, at: row.at, order: evidence.size });
       continue;
     }
-    fields(row, [...common, 'callId', 'category', 'details']);
+    const reviewed = Object.hasOwn(row, 'reviewId');
+    fields(row, [...common, 'callId', 'category', 'details', ...(reviewed ? ['reviewId'] : [])]);
+    if (reviewed) check(row.source === 'office' && id(row.reviewId) && !flagged.has(row.category));
     const call = byCall.get(row.callId);
     check(call && row.previous === call.evidenceId && row.at >= call.connectedAt + call.connectedMs
       && row.at >= call.history.at(-1).at);
@@ -393,19 +396,25 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
   const pin = Object.freeze({ ...scope });
 
-  async function snapshot() {
+  async function inspect(outerSignal, outerDeadline = Infinity) {
     const controller = new AbortController();
+    // An office grant can expire before the projection's own read budget.
+    // Carry its limit through every join, even when a reader returns late.
+    const signal = outerSignal ? AbortSignal.any([controller.signal, outerSignal]) : controller.signal;
     try {
-      let last = now(), validUntil = Infinity;
+      let last = now(), validUntil = outerDeadline;
       const end = last + timeoutMs;
       function clock() {
         const at = now();
-        check(time(at) && time(last) && time(end) && at >= last && at < end && at < validUntil);
+        check(!signal.aborted && time(at) && time(last) && time(end) && at >= last && at < end && at < validUntil);
         return (last = at);
       }
       async function read(reader, keys) {
         const since = clock();
-        const row = await bounded(() => reader(pin, controller.signal), Math.min(end, validUntil) - since);
+        const row = await bounded(() => {
+          clock();
+          return reader(pin, signal);
+        }, Math.min(end, validUntil) - since);
         fields(row, [...outerKeys, ...keys]);
         check(row.access === 'approved' && isDeepStrictEqual(row.scope, pin) && time(row.observedAt)
           && row.observedAt >= since && row.observedAt <= clock() && time(row.validUntil));
@@ -464,9 +473,13 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
       const result = freeze({ ...data, asOf, observedAt: source.observedAt, validUntil, version });
       clock();
       receipts.set(result, isCurrent);
-      return result;
+      return { view: result, source, changes };
     } catch { throw new Error('Office evidence requires review.'); }
     finally { controller.abort(); }
+  }
+
+  async function snapshot() {
+    return (await inspect()).view;
   }
 
   async function isCurrent(prior) {
@@ -477,7 +490,27 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
       return fresh.asOf >= at && fresh.asOf < prior.validUntil && fresh.version === prior.version;
     } catch { return false; }
   }
-  return Object.freeze({ snapshot, isCurrent });
+
+  // Apply a proposed change to a private copy with the very same projection
+  // used by the office. A correction cannot erase a pending effect or detach
+  // a repeat from its issue. Only the approved audit reader can prove a save.
+  function validate(source, changes, next) {
+    const calls = structuredClone(source.calls);
+    const after = { ...source, observedAt: next.at, changeIds: [...source.changeIds, next.evidenceId] };
+    const proposed = corrections(after, calls, [...changes, next]);
+    project(groupCalls(calls, proposed), next.at);
+  }
+
+  function actions(options) {
+    const { authorize, append, readRestoration } = options;
+    const callbacks = [readOffice, readApprovedChanges, authorize, append,
+      ...[readBookings, readTransfers, readRestoration].filter(x => x !== undefined)];
+    check(callbacks.every(f => typeof f === 'function') && new Set(callbacks).size === callbacks.length);
+    const { bindOfficeActions } = require('./office-actions');
+    const ownsView = view => receipts.get(view) === isCurrent;
+    return bindOfficeActions({ scope: pin, inspect, validate, intake, ownsView, now, timeoutMs }, options);
+  }
+  return Object.freeze({ snapshot, isCurrent, actions });
 }
 
 module.exports = { classifyOfficeCall, createOfficeFollowThrough, isOfficeSnapshot: value => receipts.has(value),

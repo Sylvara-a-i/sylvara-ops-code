@@ -353,6 +353,24 @@ test('restoration pending, incomplete settlement, stale readback or a different 
   await assert.rejects(run(), held);
 });
 
+test('an office decision during the final restoration read invalidates the open callback totals', async () => {
+  const { f, run, closure } = await pilot();
+  let reads = 0;
+  await assert.rejects(run({ readClosure: async () => {
+    if (++reads === 2) {
+      f.adjust({ action: 'claim' });
+      f.adjust({ action: 'close' });
+    }
+    return closure;
+  } }), held);
+  assert.equal(reads, 2);
+  const revised = await run();
+  assert.equal(revised.totals.openCallbacks, 0);
+  assert.equal(revised.totals.closedWithoutBooking, 1);
+  assert.equal(revised.totals.bookedByOffice, 0);
+  assert.equal(revised.completedCallbacks, null);
+});
+
 test('the original restored line, audience and current private report must all belong to this test', async () => {
   const { run, closure, destination } = await pilot();
   const result = await run();
