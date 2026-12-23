@@ -346,6 +346,34 @@ original line behavior. Keep the alternate destination available until
 restoration is confirmed. Recheck the other company independently. Resume
 only after the office reconciles outcomes and the required approvals hold.
 
+### Monthly Performance Report
+
+Use [the managed review](lib/managed-office-review.js) for one closed
+Launch period. The trusted host supplies the agreed company, location,
+period ID, start, exclusive end and approved destination from the original
+terms. Compare the current office record with that scope. Attach a rule
+change only when the same reviewed period supplies the later comparison.
+Keep the earlier incident and rehearsal out of the totals. A backup claim
+records action by a person. It cannot establish delivery of an alert.
+
+For an existing private artifact, [check delivery](lib/monthly-report-delivery.js)
+against the independent monthly recipient approval, protected document,
+provider send, recipient inbox and owner's inspection. Each reader gets
+only the fixed period and cancellation signal. Require complete, current,
+independently scoped results and opaque references. Compare the exact
+revision, file digest, recipient and original message across both reads.
+Use the existing reporting budget with write limits at zero. The review
+reserves eight source reads, two report run reads and two WorkDrive reads.
+The host must separately bound the underlying office and setup readers.
+This path has no sender. The assisted test's delivery grant cannot be reused.
+
+Run `node --test test/managed-office-review.test.js test/monthly-report-delivery.test.js`
+with fictional records. Check a changed approval, a corrected callback
+with unchanged totals, a missing acknowledgment and a consistent send to
+the wrong person. Hold a discrepancy, withdraw the affected view from
+review and reconcile the protected originals. Retain the previous revision
+as history. Never resubmit to fill an evidence gap.
+
 ### First paid Launch office decisions
 
 [The Development policy](lib/launch-office-policy.js) implements the private

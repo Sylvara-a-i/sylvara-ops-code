@@ -5,7 +5,7 @@ It grants no authority to launch, change a provider or spend money.
 
 ## Internal phone qualification
 
-Keep the practice app available and all live routes off. Use revision 4 of
+Keep the practice app available and all live routes off. Use revision 5 of
 the [release criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance).
 Preserve earlier receipts with their original scope. Older Telnyx and
 Retell instructions apply only to their original evidence. The preliminary

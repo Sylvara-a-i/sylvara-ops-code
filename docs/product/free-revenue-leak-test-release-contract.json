@@ -5,9 +5,9 @@
   "environments": ["development", "dark_production"],
   "customer_facing_name": "Free Revenue Leak Test",
   "release_acceptance": {
-    "revision": 4,
+    "revision": 5,
     "receipts": {
-      "previous_revision": 3,
+      "previous_revision": 4,
       "previous_scope": "historical_only",
       "allow_automatic_promotion": false
     },
@@ -146,7 +146,8 @@
         "crm_integration": "CRM Integration",
         "qualification": "Job Screening",
         "warm_transfer": "Call Transfers",
-        "managed_review": "Callback Reviews"
+        "managed_review": "Callback Reviews",
+        "monthly_performance_report": "Monthly Performance Report"
       },
       "commercial_review": {
         "eligible_plan": "Launch",
@@ -171,8 +172,23 @@
       "eligible_origins": ["reviewed_free_test", "direct_paid"],
       "capabilities": [
         "coverage", "spam_review", "calendar_booking", "crm_integration",
-        "qualification", "warm_transfer", "managed_review"
+        "qualification", "warm_transfer", "managed_review", "monthly_performance_report"
       ],
+      "monthly_performance_report": {
+        "source": "managed_review",
+        "scope": "one_location_one_agreed_period",
+        "requires": [
+          "distinct_accepted_calls_and_reconciled_reasons",
+          "eligible_requests_and_bookings_by_source",
+          "open_closed_overdue_and_unknown_outcomes",
+          "current_jobs_repeats_and_likely_spam",
+          "backup_intervention_and_approved_change_history",
+          "retest_recurrence_and_next_action",
+          "independent_send_receipt_and_inspection_evidence"
+        ],
+        "missing_payment_evidence": "unknown",
+        "delivery_enabled": false
+      },
       "appointments": {
         "supported_pairings": 1,
         "enabled_by_default": false,
@@ -199,6 +215,7 @@
         "office_owner_backup_and_overdue_recovery",
         "approved_rule_change_retest_and_recurrence_review",
         "monthly_owner_review_with_verified_outcomes_and_unknowns",
+        "one_private_performance_report_for_the_agreed_period",
         "billing_webhook_contained_or_verified_sync_only",
         "subscription_usage_invoice_and_books_reconciliation",
         "private_reporting_and_support_cost_review",

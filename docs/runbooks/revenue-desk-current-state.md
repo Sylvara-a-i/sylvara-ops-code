@@ -3,6 +3,25 @@
 [Current acceptance criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
 · [Earlier release checklist](#december-22-2026--release-checklist)
 
+## December 23, 2026 — acceptance revision 5
+
+**All three releases remain on hold.** The [paid workflow](../product/free-revenue-leak-test-release-contract.md#paid-workflow)
+requires eight deliverables. Use the existing callback review for the
+[Monthly Performance Report](../product/free-revenue-leak-test-release-contract.md#monthly-performance-report).
+Independently verify the approved period, office history, recipient and
+exact document. Keep a backup intervention visible after reassignment.
+Reconcile sending, receipt and inspection separately. The sample and
+source checks provide no evidence of a native delivery.
+
+Preserve earlier receipts under their original revision. The
+[withdrawal checks](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/507)
+remain required before private intake, test pickup and paid booking.
+The private call still needs independent readers, an installed route and
+approval. Verify the existing assisted journey before signing. Keep
+the wider schedules inactive until independently qualified. Require
+a verified calendar and CRM pairing before any paid service. Neither
+a report nor a price comparison can activate service or change terms.
+
 ## December 23, 2026 — implementation under acceptance revision 4
 
 **All three releases remain on hold.** Keep the [earlier checks](#december-23-2026--acceptance-revision-4)
