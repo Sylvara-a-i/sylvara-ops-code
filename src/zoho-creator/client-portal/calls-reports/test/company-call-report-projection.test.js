@@ -7,7 +7,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { prepareCompanyCallsPage, prepareFilteredCompanyCallsPage,
-  prepareReleasedReportsPage, prepareReviewedConversationRead, verifyReviewedConversationReadBytes } =
+  prepareReleasedReportsPage, prepareReviewedConversationRead, verifyReviewedConversationReadBytes,
+  prepareLaunchConversationRead, verifyLaunchConversationRead } =
   require("../company-call-report-projection");
 const ERROR = /^Invalid company call\/report projection evidence$/;
 
@@ -81,6 +82,114 @@ function conversation(suffix = "a") {
 }
 const planView = f => prepareReviewedConversationRead(f.input, f.trusted, f.evidence, f.policy);
 const viewError = error => error instanceof TypeError && ERROR.test(error.message);
+
+const { launchHistoryFixture, NOW: launchNow } =
+  require("../../../../zoho-catalyst/revenue-desk-call-runtime/paid-agent-acceptance/helpers/launch-call-history");
+
+// Start with a signed synthetic phone event and its actual office claim.
+// Only the independent company grants, source certification and reviewed
+// artifact are simulated at this boundary. No provider or paid profile.
+function launchReview(history, now, change = () => {}) {
+  const f = conversation();
+  const { clientId, configurationVersion, callKey, callRevision, startedAt, endedAt, observedAt } = history;
+  const { trusted, evidence, policy } = f;
+  const selection = { clientId, configurationVersion };
+  Object.assign(trusted.sourceBinding, selection);
+  Object.assign(evidence, selection, { history, observedAt, watermark: endedAt, items: [
+    { ...selection, deploymentId: evidence.deploymentId, callKey, startedAt, endedAt, outcome: "potential_job" },
+  ] });
+  f.input.callKey = callKey;
+  Object.assign(evidence.detail, selection, { callKey });
+  trusted.observedAt = policy.asOf = new Date(now).toISOString();
+  const view = trusted.conversationView;
+  Object.assign(view, selection, { callKey, callRevision, redaction: "verified", observedAt: trusted.observedAt,
+    reviewedAt: endedAt, validUntil: new Date(Date.parse(endedAt) + 60000).toISOString(),
+    retentionUntil: new Date(Date.parse(endedAt) + 90000).toISOString() });
+  const content = { schemaVersion: 1, callRevision, sourceVersion: view.sourceVersion, revision: view.revision,
+    rows: [{ speaker: "caller", text: "[details withheld]" }, { speaker: "assistant", text: "Synthetic review" }] };
+  change(content);
+  f.bytes = Buffer.from(JSON.stringify(content));
+  view.sha256 = createHash("sha256").update(f.bytes).digest("hex");
+  f.plan = () => prepareLaunchConversationRead(f.input, trusted, evidence, policy);
+  f.finish = (plan, bytes = f.bytes) => verifyLaunchConversationRead(plan, bytes, f.input, trusted, evidence, policy);
+  return f;
+}
+
+test("a reviewed Launch copy follows the exact admitted call and a late office acknowledgment without another send", async t => {
+  const h = await launchHistoryFixture(t);
+  const snapshot = async (offset, confirmed) => launchReview(await h.read({
+    now: () => launchNow + offset,
+    readOfficeAcknowledgment: confirmed ? r => ({ ...r, status: "office_acknowledged" }) : () => null,
+  }), launchNow + offset);
+  const first = await snapshot(6000, false), later = await snapshot(8000, false);
+  const before = later.finish(first.plan());
+  assert.equal(before.handoffStatus, "sent");
+  assert.equal(before.officeAcknowledged, false);
+  assert.equal(before.review, "redacted");
+  assert.equal(before.rows.length, 2);
+  frozen(before);
+  const changed = await snapshot(10000, true), current = await snapshot(12000, true);
+  const started = later.plan();
+  assert.throws(() => changed.finish(started), viewError);
+  assert.throws(() => current.finish(started), viewError);
+  const after = current.finish(changed.plan());
+  assert.equal(after.handoffStatus, "acknowledged");
+  assert.equal(after.officeAcknowledged, true);
+  assert.ok(after.rows[0].text === "[details withheld]");
+  assert.deepEqual(Object.keys(after).sort(), ["endedAt", "handoffStatus", "officeAcknowledged", "review", "rows", "startedAt"]);
+  assert.deepEqual(current.bytes, first.bytes);
+  h.assertUnchanged();
+});
+
+test("a Launch review refuses stale, foreign, revoked, unreviewed or corrected evidence on either side of the read", async t => {
+  const h = await launchHistoryFixture(t);
+  const initial = await h.read(), current = await h.read({ now: () => launchNow + 9000 });
+  const start = () => launchReview(initial, launchNow + 6000).plan();
+  for (const change of [
+    f => { f.evidence.history = null; },
+    f => { f.evidence.history.clientId = "other"; },
+    f => { f.evidence.history.callKey = "b".repeat(64); },
+    f => { f.evidence.history.configurationVersion = "other"; },
+    f => { f.evidence.history.callRevision = "c".repeat(64); },
+    f => { f.evidence.history.environment = "production"; },
+    f => { f.evidence.history.startedAt = f.evidence.history.endedAt; },
+    f => { f.evidence.history.observedAt = f.evidence.history.startedAt; },
+    f => { f.evidence.history.officeAcknowledged = true; },
+    f => { f.evidence.history.recording = true; },
+    f => { f.trusted.conversationView.consent = "withdrawn"; },
+    f => { f.trusted.conversationView.redaction = "pending"; },
+    f => { f.trusted.conversationView.callRevision = "d".repeat(64); },
+    f => { f.trusted.company.principalId = "other"; },
+  ]) {
+    const later = launchReview(structuredClone(current), launchNow + 9000);
+    change(later);
+    assert.throws(later.plan, viewError);
+    assert.throws(() => later.finish(start()), viewError);
+  }
+  const corrected = launchReview(current, launchNow + 9000);
+  corrected.evidence.detail.sourceVersion++;
+  corrected.trusted.conversationView.sourceVersion++;
+  assert.throws(() => corrected.finish(start()), viewError);
+  for (const change of [
+    r => { r.callRevision = "c".repeat(64); },
+    r => { r.sourceVersion++; },
+    r => { r.revision = "superseded"; },
+    r => { r.rows.push({ speaker: "caller", text: "1234567" }); },
+    r => { r.rows.push({ speaker: "caller", text: "123" }, { speaker: "caller", text: "4567" }); },
+    r => { r.rows.push({ speaker: "assistant", text: "(１２３)" }, { speaker: "assistant", text: "４５-" },
+      { speaker: "assistant", text: "６７" }); },
+    r => { r.rows[0].speaker = "assistant"; },
+    r => { r.rows[0].text = "test@example.invalid"; },
+    r => { r.rows[0].audio = ""; },
+    r => { r.rows[0].text = "<tag>"; },
+  ]) {
+    const plan = launchReview(initial, launchNow + 6000, change).plan();
+    assert.throws(() => launchReview(current, launchNow + 9000, change).finish(plan), viewError);
+  }
+  h.f.consent.status = "revoked";
+  assert.equal(await h.read({ now: () => launchNow + 10000 }), null);
+  h.assertUnchanged();
+});
 
 test("conversation view matches an exact company and a reviewed version without changing lists", () => {
   const a = conversation("a"), b = conversation("b");

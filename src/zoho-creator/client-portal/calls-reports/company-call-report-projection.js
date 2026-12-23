@@ -94,13 +94,30 @@ function callFilters(value) {
   return filters;
 }
 
+// Only the protected host can bind a current admission and office read to
+// the complete company snapshot. A keypad choice grants no portal access.
+function launchObservation(value, source, target, view) {
+  const row = record(value, ["schemaVersion", "environment", "clientId", "configurationVersion", "callKey",
+    "startedAt", "endedAt", "observedAt", "callRevision", "historyRevision", "handoffStatus", "officeAcknowledged"]);
+  hash(row.callRevision); hash(row.historyRevision);
+  if (row.schemaVersion !== 1 || source.environment !== "development" || row.environment !== source.environment ||
+      row.clientId !== target.clientId || row.configurationVersion !== target.configurationVersion ||
+      row.callKey !== target.callKey || row.callRevision !== view.callRevision || view.redaction !== "verified" ||
+      row.startedAt !== target.startedAt || row.endedAt !== target.endedAt || instant(row.startedAt) >= instant(row.endedAt) ||
+      instant(row.observedAt) < instant(row.endedAt) || instant(row.observedAt) > instant(source.observedAt) ||
+      !["sent", "acknowledged"].includes(row.handoffStatus) ||
+      row.officeAcknowledged !== (row.handoffStatus === "acknowledged")) deny();
+  return row;
+}
+
 // This is an offline server consistency boundary, NOT an authenticator. A
 // protected composition must supply fresh identity, grants and canonical source
 // receipts. Browser-created trusted/evidence/policy objects confer no authority.
 function project(resource, input, trusted, evidence, policy, mode = "list") {
   try {
     const withPreference = mode === "preferred", withCallFilters = mode === "filtered", withRead = mode === "read";
-    const withConversation = mode === "conversation";
+    const launch = mode === "launch";
+    const withConversation = mode === "conversation" || launch;
     const withEntitlement = withPreference || withRead;
     const request = record(input, withConversation ? ["Account", "callKey"] :
       withRead ? ["Account", "reportKey", "operation"] :
@@ -190,7 +207,7 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
         watermark: null, items: null, hasMore: false, nextCursor: null });
     }
     const source = receipt(evidence, ["snapshotId", "watermark", "sourceRevision", "clientId", "deploymentId",
-      "configurationVersion", "items", ...(withConversation ? ["detail"] : [])]);
+      "configurationVersion", "items", ...(withConversation ? ["detail"] : []), ...(launch ? ["history"] : [])]);
     owner(source);
     id(source.snapshotId);
     if (source.sourceRevision !== binding.sourceRevision) deny();
@@ -244,7 +261,7 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
       // for the exact reviewed, company-visible revision of this call.
       const view = receipt(t.conversationView, [...selected, "principalId", "creatorAccountId",
         "crmAccountId", "operation", "active", "revision", "consent", "review", "reviewedAt", "coverage",
-        "validUntil", "retentionUntil", "sha256"]);
+        "validUntil", "retentionUntil", "sha256", ...(launch ? ["callRevision", "redaction"] : [])]);
       id(view.revision); hash(view.sha256);
       if (selected.some(k => view[k] !== detail[k]) || view.principalId !== t.company.principalId ||
           view.creatorAccountId !== accountId || view.crmAccountId !== crmAccountId ||
@@ -254,13 +271,21 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
           instant(view.reviewedAt) < instant(target.endedAt) || instant(view.reviewedAt) > instant(view.observedAt) ||
           instant(view.validUntil) <= asOf || instant(view.retentionUntil) <= asOf) deny();
       const { observedAt, ...stableView } = view;
+      const history = launch ? launchObservation(source.history, source, target, view) : null;
+      const office = history ? { callRevision: history.callRevision, historyRevision: history.historyRevision,
+        startedAt: target.startedAt, endedAt: target.endedAt,
+        handoffStatus: history.handoffStatus, officeAcknowledged: history.officeAcknowledged } : {};
       const plan = freeze({ method: "GET", resource: "reviewed-conversation", operation: view.operation,
         environment: p.expectedEnvironment, organizationId: p.expectedOrganizationId,
         clientId: binding.clientId, deploymentId: binding.deploymentId, configurationVersion: binding.configurationVersion,
         sourceRevision: binding.sourceRevision, callKey: target.callKey,
         sourceVersion: detail.sourceVersion, revision: view.revision, sha256: view.sha256, checkedAt: p.asOf,
-        observedAt: new Date(Math.min(instant(t.observedAt), instant(source.observedAt), instant(observedAt))).toISOString() });
-      conversationReads.set(plan, digest([p.maxAgeMs, identity, binding, target, stableView]));
+        ...office,
+        observedAt: new Date(Math.min(instant(t.observedAt), instant(source.observedAt), instant(observedAt),
+          history ? instant(history.observedAt) : asOf)).toISOString() });
+      if (asOf - instant(plan.observedAt) > p.maxAgeMs) deny();
+      conversationReads.set(plan, digest([mode, p.expectedEnvironment, p.expectedOrganizationId,
+        p.maxAgeMs, identity, binding, target, stableView, office]));
       return plan;
     }
     rows.sort((a, b) => compare(a[key], b[key]));
@@ -366,15 +391,71 @@ function prepareReviewedConversationRead(input, trusted, evidence, policy) {
 
 // The protected reader obtains fresh authority after fetching the reviewed
 // copy. Each attempt consumes its plan, including a revoked or failed read.
+// The private handoff status can change without a new conversation.
+// Keep ordinary and Launch read plans separate and consume both once.
+function verifiedConversation(plan, bytes, input, trusted, evidence, policy, prepare) {
+  const initial = conversationReads.get(plan);
+  if (!initial) deny();
+  conversationReads.delete(plan);
+  const current = prepare(input, trusted, evidence, policy);
+  if (conversationReads.get(current) !== initial || instant(current.observedAt) <= instant(plan.checkedAt)) deny();
+  return { current, copy: copyVerifiedBytes(bytes, current.sha256) };
+}
+
 function verifyReviewedConversationReadBytes(plan, bytes, input, trusted, evidence, policy) {
   try {
-    const initial = conversationReads.get(plan);
-    if (!initial) deny();
-    conversationReads.delete(plan);
-    const current = prepareReviewedConversationRead(input, trusted, evidence, policy);
-    if (conversationReads.get(current) !== initial || instant(current.observedAt) <= instant(plan.checkedAt)) deny();
-    return copyVerifiedBytes(bytes, current.sha256);
+    return verifiedConversation(plan, bytes, input, trusted, evidence, policy, prepareReviewedConversationRead).copy;
   } catch { deny(); }
+}
+
+function prepareLaunchConversationRead(input, trusted, evidence, policy) {
+  return project("calls", input, trusted, evidence, policy, "launch");
+}
+
+// Only the exact, company-released redacted artifact is eligible. Parsing
+// enforces a text-only format. It cannot establish redaction or consent.
+function reviewedTurns(bytes, plan) {
+  if (bytes.length > 128 * 1024) deny();
+  const data = JSON.parse(bytes.toString("utf8"));
+  // Require the compact serialization, including one occurrence of each key.
+  if (!bytes.equals(Buffer.from(JSON.stringify(data)))) deny();
+  const item = record(data, ["schemaVersion", "callRevision", "sourceVersion", "revision", "rows"]);
+  if (item.schemaVersion !== 1 || item.callRevision !== plan.callRevision ||
+      item.sourceVersion !== plan.sourceVersion || item.revision !== plan.revision) deny();
+  const rows = list(item.rows);
+  if (rows.length < 2 || rows.length > 256) deny();
+  const speakers = new Set();
+  const blocks = [];
+  let previous;
+  const turns = rows.map(row => {
+    const { speaker, text } = record(row, ["speaker", "text"]);
+    if (!["caller", "assistant"].includes(speaker) || typeof text !== "string" || !text.trim() ||
+        text.length > 2000 || /[\p{C}\p{Zl}\p{Zp}\uFFFD<>@]|\b(?:https?:|www\.)/iu.test(text)) deny();
+    if (speaker !== previous) blocks.push([]);
+    blocks.at(-1).push(text);
+    previous = speaker;
+    speakers.add(speaker);
+    return { speaker, text };
+  });
+  // A single utterance may be split across several caption fragments.
+  if (speakers.size !== 2 || blocks.some(block =>
+    /(?:\p{Nd}[\s().+-]*){7}/u.test(block.join(" ").normalize("NFKC")))) deny();
+  return turns;
+}
+
+// Consume once. A changed office receipt requires a fresh read. Only a
+// changed call or copy requires replacing the content release itself.
+function verifyLaunchConversationRead(plan, bytes, input, trusted, evidence, policy) {
+  let copy;
+  try {
+    const result = verifiedConversation(plan, bytes, input, trusted, evidence, policy, prepareLaunchConversationRead);
+    copy = result.copy;
+    const { current } = result;
+    const { startedAt, endedAt, handoffStatus, officeAcknowledged } = current;
+    return freeze({ startedAt, endedAt, handoffStatus, officeAcknowledged,
+      review: "redacted", rows: reviewedTurns(copy, current) });
+  } catch { deny(); }
+  finally { copy?.fill(0); }
 }
 
 function copyVerifiedBytes(bytes, expectedSha256) {
@@ -411,5 +492,6 @@ function verifyReleasedReportReadBytes(plan, bytes, input, trusted, evidence, po
 
 module.exports = { prepareCompanyCallsPage, prepareFilteredCompanyCallsPage,
   prepareReviewedConversationRead, verifyReviewedConversationReadBytes,
+  prepareLaunchConversationRead, verifyLaunchConversationRead,
   prepareReleasedReportsPage, preparePreferredReleasedReportsPage, prepareReleasedReportRead,
   verifyReleasedReportReadBytes };

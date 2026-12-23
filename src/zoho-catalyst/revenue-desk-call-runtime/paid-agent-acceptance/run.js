@@ -122,6 +122,7 @@ const phoneGroup = {
   id: 'launch-phone-admission', scope: 'synthetic-signed-input-no-media', file: 'launch-phone-admission.test.js',
   names: [
     'binds one signed inbound through one office claim and an independent acknowledgment',
+    'withholds history if the office changes during carrier or receipt readback',
     'rejects unauthenticated ambiguous and unassigned input without a default agent',
     'requires one active approval and matching carrier evidence',
     'requires complete playback then exactly one later keypad assent',
