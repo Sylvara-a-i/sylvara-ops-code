@@ -2,7 +2,9 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const { isOfficeSnapshot, isCurrentOfficeSnapshot } = require('./office-follow-through');
-const { reference } = require('./carrier-evidence');
+const { exact, reference } = require('./carrier-evidence');
+const { localWindow } = require('./coverage-rules');
+const { summarizePilotTraffic } = require('./pilot-traffic-review');
 const { validateSnapshot } = require(
   '../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-control');
 const { reviewCallOutcomes } = require('../../revenue-desk-analytics/tools/opportunity-value');
@@ -63,7 +65,7 @@ function summarizeOffice(snapshot) {
   });
 }
 
-function compare(snapshot, baseline) {
+function comparableRecords(snapshot, baseline) {
   if (baseline === null) return null;
   const { scope, startAt, endAt, lineRef, scheduleRef, evidenceClass,
     connectedCalls, eligibleRequests, missedRequests } = baseline;
@@ -74,9 +76,15 @@ function compare(snapshot, baseline) {
   // week cannot establish what the office usually handled in this window.
   if (evidenceClass !== 'verified_business_records' || lineRef !== snapshot.lineRef
       || scheduleRef !== snapshot.scheduleRef || endAt > snapshot.startAt
-      || (snapshot.startAt - startAt) % week !== 0
       || endAt - startAt !== snapshot.endAt - snapshot.startAt) return null;
   return Object.freeze({ startAt, endAt, connectedCalls, eligibleRequests, missedRequests });
+}
+
+// Historical reports have no independently reviewed local calendar.
+// Preserve their original whole-week offset requirement.
+function compare(snapshot, baseline) {
+  const prior = comparableRecords(snapshot, baseline);
+  return prior && (snapshot.startAt - prior.startAt) % week === 0 ? prior : null;
 }
 
 function recommendation(totals, comparison, capacity) {
@@ -285,4 +293,54 @@ async function reviewPilotResults(office, report, { readClosure, readOutcomes, r
   } catch { throw new Error('Results Review requires reconciliation.'); }
 }
 
-module.exports = { summarizeOffice, reviewPilotResults };
+// Equal elapsed time alone does not establish comparable shop hours.
+// Require the same local clock and the same staffed and custom windows.
+// Only the new Development review has this evidence. Historical reports
+// retain their original scope. The test itself is bounded to one week.
+function comparableWindow(office, plan, baseline) {
+  if (baseline === null) return null;
+  requireEvidence(exact(baseline, ['source', 'staffing', 'scope', 'startAt', 'endAt', 'lineRef',
+    'scheduleRef', 'evidenceClass', 'connectedCalls', 'eligibleRequests', 'missedRequests']));
+  const prior = comparableRecords(office, baseline);
+  if (!prior || baseline.source !== 'independent_readback' || baseline.staffing !== 'comparable'
+      || (office.startAt - prior.startAt) % 60000 !== 0) return null;
+  for (const schedule of [plan.businessHours, plan.customHours].filter(Boolean)) {
+    let at = office.startAt;
+    while (at < office.endAt) {
+      const current = localWindow(schedule, at);
+      const former = localWindow(schedule, prior.startAt + (at - office.startAt));
+      // Compare dates in the shop's calendar. The elapsed UTC offset between
+      // two local Mondays can change across daylight saving time.
+      const daysApartMs = Date.parse(current.date) - Date.parse(former.date);
+      if (daysApartMs < week || daysApartMs % week !== 0
+          || current.wall !== former.wall || current.rule !== former.rule) return null;
+      at += 60000 - at % 60000;
+    }
+  }
+  return prior;
+}
+
+// Internal schedule comparison only. Keep the historical after-hours
+// report and its separate audience, suppression and delivery gates intact.
+// Take the final office read after the connection and outcome join.
+async function reviewPilotTraffic(office, plan, history, now = Date.now) {
+  try {
+    const at = now();
+    const attribution = summarizePilotTraffic(office, plan, history, at);
+    const pinnedHistory = structuredClone(history);
+    const totals = summarizeOffice(office);
+    const comparison = comparableWindow(office, plan, history.baseline);
+    const complete = ['seven_day_limit_reached', 'call_limit_reached'].includes(history.stopReason)
+      && !attribution.pickup.unknown.connectedCalls && !attribution.unknownOrigins && !attribution.inFlightOvershoot;
+    const advice = complete ? recommendation(totals, comparison, history.capacity) : 'gather_more_evidence';
+    const expiresAt = Math.min(office.validUntil, history.validUntil);
+    requireEvidence(await isCurrentOfficeSnapshot(office));
+    const checkedAt = now();
+    requireEvidence(count(checkedAt) && checkedAt >= at && checkedAt < expiresAt
+      && isDeepStrictEqual(history, pinnedHistory));
+    return Object.freeze({ totals, ...attribution, comparison, stopReason: history.stopReason,
+      recommendation: advice, revenueForecast: null });
+  } catch { throw new Error('Call attribution requires reconciliation.'); }
+}
+
+module.exports = { summarizeOffice, reviewPilotResults, reviewPilotTraffic };
