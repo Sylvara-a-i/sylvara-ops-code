@@ -145,6 +145,44 @@ function parseFrame(raw) {
   return parseUniqueJson(Buffer.from(raw));
 }
 
+// Cache reads and writes are disjoint subsets of input. A missing counter
+// means the supplier cost needs reconciliation, never an observed zero.
+function verifyBackendTokens(totals) {
+  const fields = ['inputTokens', 'outputTokens'];
+  const { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens,
+    cacheWrite30mTokens, cacheWrite12hTokens } = totals;
+  if (cachedInputTokens !== undefined) fields.push('cachedInputTokens');
+  if (cacheWriteTokens !== undefined) {
+    check(cachedInputTokens !== undefined);
+    fields.push('cacheWriteTokens');
+  }
+  if (cacheWrite30mTokens !== undefined || cacheWrite12hTokens !== undefined) {
+    check(cacheWriteTokens !== undefined && cacheWrite30mTokens + cacheWrite12hTokens === cacheWriteTokens);
+    fields.push('cacheWrite30mTokens', 'cacheWrite12hTokens');
+  }
+  exact(totals, fields);
+  check(Object.values(totals).every(x => Number.isSafeInteger(x) && x >= 0)
+    && Number.isSafeInteger(inputTokens + outputTokens)
+    && (cachedInputTokens ?? 0) + (cacheWriteTokens ?? 0) <= inputTokens);
+}
+
+function responseTokens(usage) {
+  const { input_tokens: inputTokens, output_tokens: outputTokens, input_tokens_details: details } = usage;
+  const base = { inputTokens, outputTokens };
+  verifyBackendTokens(base);
+  check(usage.total_tokens === inputTokens + outputTokens);
+  if (!details) return base;
+  const counts = { ...base, cachedInputTokens: details.cached_tokens };
+  if (Object.hasOwn(details, 'cache_write_tokens')) counts.cacheWriteTokens = details.cache_write_tokens;
+  if (Object.hasOwn(details, 'cache_write_tokens_details')) {
+    counts.cacheWrite30mTokens = details.cache_write_tokens_details?.ttl_30m_tokens;
+    counts.cacheWrite12hTokens = details.cache_write_tokens_details?.ttl_12h_tokens;
+  }
+  // Malformed optional pricing data must not lose a confirmed caller request.
+  try { verifyBackendTokens(counts); } catch { return base; }
+  return counts;
+}
+
 function toolArguments({ name, arguments: raw, status }) {
   check(status === 'completed' && typeof raw === 'string' && Buffer.byteLength(raw) <= 4096);
   const args = parseFrame(raw);
@@ -163,4 +201,4 @@ function toolArguments({ name, arguments: raw, status }) {
 }
 
 module.exports = { verifyIncoming, consumeIncoming, configuration, policyDigest, matchesSession, parseFrame,
-  toolArguments, token, webhookKey, requiredMedia };
+  toolArguments, responseTokens, verifyBackendTokens, token, webhookKey, requiredMedia };

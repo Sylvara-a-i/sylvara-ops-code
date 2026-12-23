@@ -227,7 +227,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     const result = await response('response.output_item.done', { item: { type: 'function_call', status: 'completed',
       call_id: 'c_' + id, name, arguments: JSON.stringify(args) } });
     if (result === 'received') assert.equal(await response('response.completed', { response: { id, status: 'completed',
-      usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } }), 'completed');
+      usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10,
+        input_tokens_details: state.inputTokenDetails } } }), 'completed');
     return result;
   }
   async function corrected(host) {

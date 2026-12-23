@@ -86,6 +86,34 @@ the caller disconnected.
   private evidence and verify restoration. Retain the prior operator build
   and disable this adapter before reverting its source.
 
+## Reconciling the supplier charge
+
+Use the final [Live duration and delegated response usage](https://developers.openai.com/api/docs/guides/voice-latency-cost?voice-api=live).
+Each response contributes once. The private terminal and request evidence
+carry input and output totals. Where every response supplies them, keep
+cached reads, total writes and the write counts by lifetime. A missing
+category is unknown. A contradictory cache breakdown leaves the base
+totals available for investigation without discarding the service request.
+
+Match the approved backend model, service tier and actual rates to the
+supplier statement. Check the [context pricing rule](https://developers.openai.com/api/docs/pricing)
+per response. A session total above the short-context threshold does
+not establish which requests crossed it. Hold mixed or unknown rates
+for separate reconciliation.
+
+[Cached reads and writes](https://developers.openai.com/api/docs/guides/prompt-caching)
+are part of input. Subtract them before pricing ordinary input. Use either
+the split or the applicable total for writes, never both. Hold unresolved
+costs, including a missing split where write rates differ. A supplier
+counter cannot release customer minutes or lift a usage hold.
+
+Before enabling, verify both hosts accept the reviewed counters. Recheck
+one corrected request after restart, including an explicit zero, a missing
+category and a duplicate completion. Confirm the original request remains
+single and no counter or raw provider event appears on the tablet. On a
+mismatch drain the visit and restore both prior builds together. Do not
+replace an existing terminal receipt.
+
 ## Reviewed text for a fictional qualification
 
 Saved audio stays off. Use consented redacted text for quality review only

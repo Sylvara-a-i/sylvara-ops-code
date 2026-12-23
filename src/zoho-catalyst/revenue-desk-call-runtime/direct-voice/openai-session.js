@@ -4,13 +4,27 @@ const { createHash } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { check } = require('../sales-demo/ledger');
 const { verifyIncoming, consumeIncoming, configuration, matchesSession,
-  parseFrame, toolArguments, token } = require('./openai-protocol');
+  parseFrame, toolArguments, responseTokens, verifyBackendTokens, token } = require('./openai-protocol');
 
 const { createCapture } = require('./conversation-capture');
 
 const audio = new Set(['session.input_audio.append', 'session.output_audio.delta']);
 const captions = new Set(['session.input_transcript.delta', 'session.output_transcript.delta']);
 const closeReasons = new Set(['remote_hangup', 'close_requested', 'expired', 'content', 'connection_lost']);
+
+// Count an accepted response once. Keep each optional total only when
+// every response in the session supplied that category.
+function addResponse(previous, usage) {
+  const next = responseTokens(usage);
+  if (previous) {
+    for (const name of Object.keys(next)) {
+      if (Object.hasOwn(previous, name)) next[name] += previous[name];
+      else delete next[name];
+    }
+    verifyBackendTokens(next);
+  }
+  return Object.freeze(next);
+}
 
 function usageSeconds(usage, previous) {
   const seconds = usage?.seconds;
@@ -45,7 +59,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   const calls = new Set();
   const responses = new Map();
   const seenResponses = new Set();
-  const backend = { inputTokens: 0, outputTokens: 0 };
+  let backend;
   let session;
   let phase = 'new';
   let socket;
@@ -178,13 +192,8 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     check(pending);
     if (event.type === 'response.completed') {
       const { id, status, usage } = event.response;
-      check(id === pending.id && status === 'completed'
-        && Number.isSafeInteger(usage.input_tokens) && usage.input_tokens >= 0
-        && Number.isSafeInteger(usage.output_tokens) && usage.output_tokens >= 0
-        && usage.total_tokens === usage.input_tokens + usage.output_tokens);
-      backend.inputTokens += usage.input_tokens;
-      backend.outputTokens += usage.output_tokens;
-      check(Number.isSafeInteger(backend.inputTokens + backend.outputTokens));
+      check(id === pending.id && status === 'completed');
+      backend = addResponse(backend, usage);
       responses.delete(delegation);
       return 'completed';
     }
@@ -235,7 +244,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     capture?.discard();
     const saved = await guarded('terminal', signal => onTerminal({
       sessionId, eventId: frame.event_id, reason, usageSeconds: final, verified,
-      backendTokens: Object.freeze({ ...backend }), signal,
+      backendTokens: backend ?? Object.freeze({ inputTokens: 0, outputTokens: 0 }), signal,
     }));
     check(saved === true && verified);
     phase = 'closed';
