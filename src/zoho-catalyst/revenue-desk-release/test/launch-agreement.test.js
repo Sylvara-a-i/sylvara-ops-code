@@ -175,6 +175,22 @@ test('a live or unreviewed test cannot reserve setup, even with a matching paid 
   hold(guardFor(db, original).review(next));
 });
 
+test('direct qualification cannot bypass a test already recorded on the same Deal', t => {
+  const db = database(t);
+  const direct = () => launchFixture({ entryKind: 'direct_paid' });
+  const empty = { Test_Status: 'Not Started', Test_Start_At: null, Test_End_At: null, Results_Review_At: null };
+  for (const patch of [{ Test_Status: 'Live' }, { Test_Status: 'Completed' }, { Test_Status: 'Rolled Back' },
+    ...['Test_Start_At', 'Test_End_At', 'Results_Review_At'].map(k => ({ [k]: '2025-12-08T21:10:00Z' }))]) {
+    const f = direct();
+    Object.assign(f.batch.snapshot.crm.deal, empty, patch);
+    hold(accept(db, f));
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM launch_agreements').get().n, 0);
+  const f = direct();
+  Object.assign(f.batch.snapshot.crm.deal, empty);
+  assert.equal(accept(db, f).status, 'verified');
+});
+
 test('the same restored test and attended review must precede each new conversion', t => {
   const db = database(t);
   const make = tag => launchFixture({ entryKind: 'reviewed_free_test', tag });

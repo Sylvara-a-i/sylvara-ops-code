@@ -465,7 +465,9 @@ recipient and office revision twice. Keep the returned `reviewedTest` in
 the private synthetic agreement snapshot. Keep it out of the office report.
 Any changed CRM completion or review time, active test, failed restoration
 or missing attendance keeps the conversion on hold. Direct-paid entry has
-its own qualification and must omit that test record.
+its own qualification and must omit that test record. If the same Deal
+already shows a test in progress or its results, resolve the discrepancy
+before accepting the direct path.
 
 Run `node --test test/pilot-conversion.test.js` to follow an example through
 the restored line and a separate paid acceptance. A report or a meeting

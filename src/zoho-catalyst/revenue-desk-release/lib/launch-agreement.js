@@ -98,7 +98,12 @@ function matchesCrmTime(value, ms) {
 function checkConversion(snapshot, scope, required) {
   const { entry, crm: { deal }, reviewedTest } = snapshot;
   if (entry.kind === 'direct_paid') {
-    check(!Object.hasOwn(snapshot, 'reviewedTest'), 'entry_conflict');
+    // A separate direct qualification can skip the test. Relabeling the
+    // same Deal cannot bypass the closeout of a test that already started.
+    check(!Object.hasOwn(snapshot, 'reviewedTest')
+      && (!Object.hasOwn(deal, 'Test_Status') || [null, 'Not Started'].includes(deal.Test_Status))
+      && ['Test_Start_At', 'Test_End_At', 'Results_Review_At'].every(k => !Object.hasOwn(deal, k) || deal[k] === null),
+    'entry_conflict');
     return null;
   }
   const { completedAtMs, reviewedAtMs, evidenceKey } = entry;
