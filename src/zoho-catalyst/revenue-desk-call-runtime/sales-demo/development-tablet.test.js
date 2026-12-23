@@ -262,6 +262,8 @@ test('the five test schedules and office preferences stay on the private discuss
   }
   assert.match(box, /data-same-role hidden[\s\S]*data-pick="distinct" type="checkbox"/);
   assert.match(box, /Verify two different people during setup, even if their titles differ/);
+  assert.match(box, /Add the request to the office queue right away/);
+  assert.match(box, /Choose the Results Review recipient separately/);
   assert.match(box, /If they say no, correct the details and ask again\. Save only after a clear yes/);
   assert.match(box, /saved only after an independent check confirms a match\.[\s\S]*If you can’t verify the save, say so/);
   assert.doesNotMatch(box, /<form|<a |type="submit"|private-proof|form-one|href=|Pine|Alex|type="text"/);
@@ -423,8 +425,33 @@ test('nine proposals keep daytime and on-call conditions and timers independent'
     assert.equal(view.answer.textContent.includes('25 seconds'), onCall);
     assert.equal(view.answer.textContent.includes('verified busy signal'), onCall);
     assert.equal(view.answer.textContent.includes('Sylvara answers first'), first === 'sylvara_first');
-    assert.match(view.office.textContent, /within 30 staffed minutes/);
+    assert.equal(/At signing, acknowledge.*bypass staff.*25-call limit/.test(view.answer.textContent),
+      schedule === 'AlwaysOn' && first === 'sylvara_first');
+    assert.match(view.office.textContent, /within 30 staffed minutes.*next shift/);
   }
+});
+
+test('changing the alert leaves the callback deadline and signing decision separate', () => {
+  const { draw, choose, mode, priority, fields, view } = discussion();
+  choose(mode, 'AlwaysOn');
+  choose(priority, 'sylvara_first');
+  fields.owner.value = 'Dispatcher';
+  fields.backup.value = 'Owner';
+  fields.due.value = 'Within one staffed hour';
+  draw();
+  assert.match(view.office.textContent, /within one staffed hour.*next shift.*private alert.*verified inbox.*confirming/);
+  fields.notify.checked = false;
+  draw();
+  assert.match(view.office.textContent, /within one staffed hour.*next shift.*Office queue only.*No email alert/);
+  assert.doesNotMatch(view.office.textContent, /verified inbox/);
+  assert.match(view.answer.textContent, /At signing, acknowledge/);
+  fields.due.value = 'Next opening';
+  draw();
+  assert.match(view.office.textContent, /at opening, or right away/);
+  assert.doesNotMatch(view.office.textContent, /next shift/);
+  choose(priority, 'team_first');
+  assert.doesNotMatch(view.answer.textContent, /At signing/);
+  assert.match(view.check.textContent, /overflow condition/);
 });
 
 test('a busy signal needs no timer and a schedule switch drops stale choices', () => {
