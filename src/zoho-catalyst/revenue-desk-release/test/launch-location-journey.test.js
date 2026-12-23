@@ -2,7 +2,11 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createLaunchAppointment, createPairingExercise } = require('../lib/launch-appointment');
+const { createLaunchAppointment, createPairingExercise, isVerifiedBooking,
+  isInstalledCalendarOnly } = require('../lib/launch-appointment');
+const { DatabaseSync } = require('node:sqlite');
+const { createLaunchAgreementReview } = require('../lib/launch-agreement');
+const { launchFixture } = require('./helpers/launch-agreement');
 const { createOfficeFollowThrough } = require('../lib/office-follow-through');
 const { summarizeOffice } = require('../lib/pilot-results-review');
 const { reviewOfficeShift } = require('../lib/managed-office-review');
@@ -24,7 +28,8 @@ async function location(t, companyId, origin, intent, open = appointmentFixture,
   const readBookings = async () => {
     const current = await flow.reconcile(pair.request);
     return { scope: setup.scope, periodId: office.source.periodId, access: 'approved',
-      observedAt: at, validUntil: at + 30000, bookings: current.outcome === 'booked' ? [current] : [] };
+      observedAt: at, validUntil: at + 30000,
+      bookings: current.outcome === 'booked' || current.calendarOnlyRef ? [current] : [] };
   };
   const view = createOfficeFollowThrough({ ...office.config, readBookings });
   function link(result) {
@@ -44,6 +49,58 @@ async function location(t, companyId, origin, intent, open = appointmentFixture,
   return { site, setup, pair, make, flow, view, office, link, readBookings,
     advance(ms) { at += ms; pair.clock.now = at; } };
 }
+
+test('an installed booking and its first renewal retain the same acceptance and activation for each origin', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const firstPeriod = { startMs: Date.UTC(2027, 0, 1), endMs: Date.UTC(2027, 1, 1) };
+  const renewal = { startMs: firstPeriod.endMs, endMs: Date.UTC(2027, 2, 1) };
+  for (const origin of ['reviewed_free_test', 'direct_paid']) {
+    let now = firstPeriod.startMs;
+    const site = locationFixture({ companyId: 'shop-' + origin, now: () => now });
+    const { binding, locationId, pairingId, mainRef } = site.site;
+    const scope = { clientId: binding.companyId, locationKey: locationId,
+      environment: 'development', billingMode: 'test', billingOrganizationId: 'fixture-billing',
+      configurationVersion: binding.configurationVersion, configurationVersionId: 'version-' + origin,
+      crmAccountId: 'account-' + origin, crmDealId: 'deal-' + origin, deploymentId: 'deployment-' + origin };
+    const f = launchFixture({ tag: origin, entryKind: origin, firstPeriod, scope,
+      setup: { lineRef: mainRef, pairRef: pairingId } });
+    const terms = createLaunchAgreementReview({ db, scope, ...f.policy });
+    f.batch.observedAtMs = now;
+    const saved = terms.accept(f.batch, f.acceptance, f.setup);
+    assert.equal(saved.status, 'verified');
+    assert.equal(saved.billingAuthority, false);
+    const { service, entry } = f.batch.snapshot;
+    site.accept(site.rows[0], now);
+    site.release.activationReference = service.activationReference;
+    now = THURSDAY + 60000;
+    const setup = await site.verify();
+    const { termsVersion, paidAcceptanceId, acceptedAtMs, entryEvidenceKey, engagementType, plan } = f.acceptance;
+    const record = { scope, termsVersion, paidAcceptanceId, acceptedAtMs, entryEvidenceKey, engagementType };
+    // Project the independently accepted service onto the smaller call read.
+    // No price, subscription, customer detail or invoice belongs on the call.
+    const paidProof = { entry, acceptance: { ...record, plan, entryKind: origin, status: 'accepted' },
+      service: { ...record, origin, status: 'active', startedAtMs: service.startedAtMs,
+        activationReference: service.activationReference } };
+    const pair = appointmentFixture({ ...setup.appointments, coverage: setup.coverage,
+      origin, paidProof, nowMs: now, connectedAtMs: now - 44000 });
+    t.after(pair.close);
+    const flow = createLaunchAppointment({ ...pair.config, setup });
+    for (const row of [pair.paid.service, pair.paid.acceptance]) row.paidAcceptanceId = 'other-acceptance';
+    assert.notEqual((await flow.offer(pair.request)).outcome, 'offered');
+    for (const row of [pair.paid.service, pair.paid.acceptance]) row.paidAcceptanceId = paidAcceptanceId;
+    const offer = await flow.offer(pair.request);
+    assert.equal(offer.outcome, 'offered');
+    const booking = await flow.select(pair.selection(offer));
+    assert.equal(booking.outcome, 'booked');
+    assert.equal(pair.calls.reserve, 1);
+    assert.equal(pair.calls.saveJob, 1);
+    const next = terms.review(f.month(renewal));
+    assert.equal(next.agreementRef, saved.agreementRef);
+    assert.equal(next.termsVersion, termsVersion);
+    assert.equal(next.setupMinor, 0);
+  }
+});
 
 test('the same release supports both paid origins and preserves a confirmed estimate as an estimate', async t => {
   const a = await location(t, 'first-company', 'direct_paid', 'service');
@@ -307,6 +364,89 @@ test('historical visit references need the original CRM save and cannot override
   assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
 });
 
+test('an estimate cannot be confirmed under the old contact after a late correction for either origin', async t => {
+  for (const origin of ['direct_paid', 'reviewed_free_test']) {
+    for (const stage of ['readPaid', 'readCall']) {
+      const shop = await location(t, 'fixture-shop', origin, 'estimate');
+      const { pair } = shop;
+      const read = pair.config.adapter[stage];
+      pair.config.adapter[stage] = key => {
+        if (pair.job().data.booking && pair.review.revision === 1) {
+          pair.review.revision = pair.review.confirmation.revision = 2;
+          pair.review.sourceRevision = pair.review.confirmation.sourceRevision = 'revision-two';
+          pair.review.contactRef = pair.review.confirmation.contactRef = 'corrected-contact';
+          pair.review.intake.callbackNumber = pair.review.confirmation.callbackNumber = '+12025550188';
+          pair.publishReview();
+        }
+        return read(key);
+      };
+      const flow = shop.make();
+      const result = await flow.select(pair.selection(await flow.offer(pair.request)));
+      assert.equal(result.outcome, 'reconcile');
+      assert.equal(result.reason, 'review_changed');
+      assert.equal(result.startMs, null);
+      assert.equal(result.appointmentId, null);
+      assert.equal(result.calendarOnlyRef, undefined);
+      assert.equal(pair.job().data.booking.contactRef, 'contact-one');
+      assert.equal((await flow.reconcile(pair.request)).reason, 'original_changed');
+      assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+    }
+  }
+});
+
+test('an orphaned estimate is a restricted calendar reference after restart, never a booked visit', async t => {
+  const open = appointmentDatabase(t);
+  const shop = await location(t, 'estimate-shop', 'reviewed_free_test', 'estimate', open);
+  const { pair } = shop;
+  const reserve = pair.config.adapter.reserve;
+  pair.config.adapter.reserve = payload => {
+    assert.equal(reserve(payload), true);
+    throw new Error('reply lost');
+  };
+  const flow = shop.make();
+  const result = await flow.select(pair.selection(await flow.offer(pair.request)));
+  assert.equal(result.reason, 'appointment_uncertain');
+  assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 0 });
+  const id = pair.visit().data.appointmentId;
+  pair.close();
+
+  const restarted = await location(t, 'estimate-shop', 'reviewed_free_test', 'estimate', open);
+  restarted.link(result);
+  const evidence = await restarted.readBookings();
+  const [partial] = evidence.bookings;
+  assert.equal(partial.calendarOnlyRef, id);
+  assert.equal(isInstalledCalendarOnly(partial, restarted.office.source), true);
+  assert.equal(isVerifiedBooking(partial), false);
+  for (const field of ['appointmentId', 'slotId', 'startMs', 'endMs', 'crmRecordId']) assert.equal(partial[field], null);
+  assert.equal(partial.appointmentVerified || partial.crmVerified, false);
+  const snapshot = await restarted.view.snapshot();
+  assert.equal(snapshot.unresolved.length, 1);
+  assert.equal(snapshot.unresolved[0].calendarOnlyRef, id);
+  assert.equal(snapshot.unresolved[0].bookingStatus, 'unconfirmed');
+  assert.equal(snapshot.unresolved[0].nextStep, 'review');
+  assert.equal(snapshot.callbacks.length, 0);
+  assert.equal(summarizeOffice(snapshot).verifiedAiBookings, 0);
+  assert.equal(summarizeOffice(snapshot).unverifiedSaves, 1);
+  assert.equal(restarted.office.changes.length, 0);
+  const project = bookings => createOfficeFollowThrough({ ...restarted.office.config,
+    readBookings: async () => ({ ...evidence, bookings }) }).snapshot();
+  await assert.rejects(project([{ ...partial }]), /Office evidence/);
+  await assert.rejects(project([partial, partial]), /Office evidence/);
+  const details = restarted.office.source.calls[0].details;
+  const originalContact = details.contactRef;
+  details.contactRef = 'different-contact';
+  await assert.rejects(project([partial]), /Office evidence/);
+  details.contactRef = originalContact;
+  const other = await location(t, 'other-shop', 'direct_paid', 'estimate');
+  assert.equal(isInstalledCalendarOnly(partial, other.office.source), false);
+  restarted.site.release.permission = 'withdrawn';
+  assert.equal((await restarted.view.snapshot()).unresolved[0].calendarOnlyRef, undefined);
+  restarted.site.release.permission = 'current';
+  restarted.pair.editAppointment({ status: 'cancelled' });
+  assert.equal((await restarted.view.snapshot()).unresolved[0].calendarOnlyRef, undefined);
+  assert.deepEqual(restarted.pair.calls, { insertClaim: 0, reserve: 0, saveJob: 0 });
+});
+
 test('an unverified CRM save reaches the office once, without a promised time or second create', async t => {
   const shop = await location(t, 'first-company', 'direct_paid', 'service');
   const { pair } = shop;
@@ -320,8 +460,14 @@ test('an unverified CRM save reaches the office once, without a promised time or
   assert.equal(view.unresolved[0].nextStep, 'review');
   assert.equal(view.unresolved[0].ownerId, shop.setup.ownerId);
   assert.equal(view.unresolved[0].priorAppointmentRef, undefined);
+  assert.equal(view.unresolved[0].calendarOnlyRef, pair.visit().data.appointmentId);
+  assert.equal(view.unresolved[0].appointmentRef, undefined);
   assert.equal(summarizeOffice(view).priorVisitsToRecheck, 0);
   assert.equal(summarizeOffice(view).unverifiedSaves, 1);
   assert.equal(summarizeOffice(view).verifiedAiBookings, 0);
   assert.equal(pair.calls.reserve, 1);
+  pair.editJob({ status: 'changed-by-office' });
+  const edited = await shop.view.snapshot();
+  assert.equal(edited.unresolved[0].calendarOnlyRef, undefined);
+  assert.equal(summarizeOffice(edited).unverifiedSaves, 1);
 });

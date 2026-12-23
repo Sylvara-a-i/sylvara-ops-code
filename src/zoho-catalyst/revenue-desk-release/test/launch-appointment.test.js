@@ -243,6 +243,7 @@ test('a revised callback requires a new confirmed revision and new choice, then 
   assert.equal((await w.offer(f.request)).reason, 'incomplete');
   f.review.confirmation.contactRef = f.review.contactRef;
   f.review.confirmation.sourceRevision = f.review.sourceRevision;
+  f.publishReview();
   assert.equal((await w.select(older)).reason, 'selection_unverified');
   assert.deepEqual(f.calls, none);
   const current = await select(f, w);
@@ -519,6 +520,56 @@ test('a competing worker can withdraw the choice during the final pre-reservatio
   assert.deepEqual(b.calls, none);
 });
 
+test('a delayed affirmative duplicate cannot undo an intervening refusal after restart', async t => {
+  for (const explicit of [false, true]) {
+    const open = database(t);
+    const prior = open();
+    const workflow = createPairingExercise(prior.config);
+    const offer = await workflow.offer(prior.request);
+    const eventId = explicit ? 'original-answer' : undefined;
+    const delayed = prior.selection(offer, true, eventId);
+    noPromise(await workflow.select(prior.selection(offer, false)));
+    prior.close();
+
+    const restart = open();
+    restart.clock.now++;
+    restart.selection(offer, true, eventId);
+    if (explicit) assert.throws(() => restart.selection(offer, false, eventId), /Conflicting answer/);
+    assert.equal(restart.config.adapter.readSelection()[0].data.accepted, false);
+    const next = createPairingExercise(restart.config);
+    noPromise(await next.select(delayed));
+    assert.deepEqual(restart.calls, none);
+    const fresh = restart.selection(offer, true, 'fresh-decision');
+    assert.ok(isVerifiedBooking(await next.select(fresh)));
+    assert.deepEqual(restart.calls, once);
+  }
+});
+
+test('a correction on another connection fences each actual write, including a late CRM patch', async t => {
+  for (const stage of ['insertClaim', 'reserve', 'saveJob']) {
+    const open = database(t);
+    const a = open({ intent: 'estimate' }), b = open({ intent: 'estimate' });
+    const write = a.config.adapter[stage];
+    a.config.adapter[stage] = payload => {
+      assert.match(payload.expectedReviewRef, /^[0-9a-f]{64}$/);
+      b.review.revision = b.review.confirmation.revision = 2;
+      b.review.contactRef = b.review.confirmation.contactRef = 'corrected-contact';
+      b.review.sourceRevision = b.review.confirmation.sourceRevision = 'revision-two';
+      b.review.intake.callbackNumber = b.review.confirmation.callbackNumber = '+12025550188';
+      b.publishReview();
+      return write(payload);
+    };
+    const result = await select(a);
+    noPromise(result);
+    assert.equal(result.appointmentId, null);
+    assert.equal(Boolean(a.visit()), stage === 'saveJob');
+    assert.equal(a.job().data.booking, null);
+    assert.equal(a.config.adapter.readClaim({ operationKey: result.operationKey }).length, stage === 'insertClaim' ? 0 : 1);
+    noPromise(await createPairingExercise(b.config).reconcile(b.request));
+    assert.deepEqual(b.calls, none);
+  }
+});
+
 test('a newer choice fences the actual SQLite claim, reservation and CRM update across connections', async t => {
   for (const stage of ['insertClaim', 'reserve', 'saveJob']) {
     const open = database(t);
@@ -586,7 +637,8 @@ test('withdrawal after a successful write preserves the originals without confir
     noPromise(await next.reconcile(restart.request));
     // The same answer at the same timestamp after a refusal is a different
     // decision. It cannot bless a save executed under the old one.
-    restart.selection(offer);
+    restart.selection(offer, true, 'new-affirmative');
+    assert.equal(restart.config.adapter.readSelection()[0].data.accepted, true);
     assert.notEqual(restart.config.adapter.readSelection()[0].data.selectionId, originalChoice);
     noPromise(await next.select(input));
     noPromise(await next.reconcile(restart.request));
@@ -826,6 +878,122 @@ test('calendar edits during CRM read cannot certify a cancelled, moved or replac
       assert.deepEqual(f.calls, once);
     }
   }
+});
+
+test('late office cancellations invalidate both linked visits and calendar-only exceptions', async t => {
+  const { locationFixture } = require('./helpers/launch-setup');
+  const site = await locationFixture().verify();
+  for (const origin of ['direct_paid', 'reviewed_free_test']) {
+    for (const orphan of [false, true]) {
+      for (const stage of ['readPaid', 'readCall']) {
+        const f = setup(t, { ...site.appointments, coverage: site.coverage, origin, intent: 'estimate' });
+        const { adapter } = f.config;
+        const make = () => createLaunchAppointment({ ...f.config, setup: site });
+        if (orphan) {
+          const { reserve } = adapter;
+          adapter.reserve = command => {
+            assert.equal(reserve(command), true);
+            throw new Error('Synthetic response loss');
+          };
+          noPromise(await select(f, make()));
+          assert.equal((await make().reconcile(f.request)).calendarOnlyRef, f.visit().data.appointmentId);
+        }
+        const { readJob } = adapter, wait = adapter[stage];
+        let inspected = false, cancelled = false;
+        adapter.readJob = key => {
+          const rows = readJob(key);
+          inspected = orphan || !!rows[0].data.booking;
+          return rows;
+        };
+        adapter[stage] = key => {
+          if (inspected && !cancelled) {
+            if (stage === 'readPaid') f.editJob({ status: 'cancelled', booking: null });
+            else f.editAppointment({ status: 'cancelled' });
+            cancelled = true;
+          }
+          return wait(key);
+        };
+        const flow = make();
+        const result = orphan ? await flow.reconcile(f.request) : await select(f, flow);
+        assert.equal(cancelled, true);
+        noPromise(result);
+        assert.equal(result.outcome, 'reconcile');
+        assert.equal(result.reason, stage === 'readPaid' ? 'crm_unverified' : 'appointment_unverified');
+        assert.equal(result.appointmentId, null);
+        assert.equal(result.calendarOnlyRef, undefined);
+        assert.deepEqual(f.calls, { ...once, saveJob: orphan ? 0 : 1 });
+      }
+    }
+  }
+});
+
+for (const change of ['correction', 'handoff']) {
+  test('a ' + change + ' during either final record comparison invalidates the original choice', async t => {
+    for (const stage of ['readJob', 'readAppointment']) {
+      const f = setup(t);
+      const read = f.config.adapter[stage];
+      let observed = false;
+      f.config.adapter[stage] = key => {
+        const rows = read(key);
+        if (observed && change === 'handoff') f.recordEffect('handoff');
+        if (observed && change === 'correction') {
+          f.review.revision = f.review.confirmation.revision = 2;
+          f.review.sourceRevision = f.review.confirmation.sourceRevision = 'revision-two';
+          f.review.contactRef = f.review.confirmation.contactRef = 'corrected-contact';
+          f.publishReview();
+        }
+        observed = !!f.job().data.booking;
+        return rows;
+      };
+      const result = await select(f);
+      noPromise(result);
+      assert.equal(result.reason, change === 'handoff' ? 'call_unverified' : 'review_changed');
+      assert.equal(result.appointmentVerified, false);
+      assert.deepEqual(f.calls, once);
+    }
+  });
+}
+
+test('the final CRM comparison cannot renew the deadline or accept ambiguous evidence', async t => {
+  for (const change of ['timeout', 'duplicate', 'revision']) {
+    const f = setup(t);
+    f.config.timeoutMs = 100;
+    const { readJob } = f.config.adapter;
+    let inspected = false;
+    f.config.adapter.readJob = key => {
+      const rows = readJob(key);
+      if (inspected) {
+        if (change === 'timeout') f.clock.now += f.config.timeoutMs;
+        if (change === 'duplicate') return [...rows, ...readJob(key)];
+        if (change === 'revision') rows[0].data.version = 'later-version';
+      }
+      inspected = !!rows[0].data.booking;
+      return rows;
+    };
+    const result = await select(f);
+    noPromise(result);
+    assert.equal(result.outcome, 'reconcile');
+    assert.equal(result.appointmentVerified, false);
+    assert.deepEqual(f.calls, once);
+  }
+});
+
+test('a cancelled calendar entry cannot survive a CRM conflict as a verified visit', async t => {
+  const f = setup(t);
+  const { readCall, saveJob } = f.config.adapter;
+  f.config.adapter.saveJob = payload => {
+    f.editJob({ status: 'assigned_by_staff' });
+    return saveJob(payload);
+  };
+  f.config.adapter.readCall = key => {
+    if (f.calls.saveJob) f.editAppointment({ status: 'cancelled' });
+    return readCall(key);
+  };
+  const result = await select(f);
+  noPromise(result);
+  assert.equal(result.reason, 'appointment_unverified');
+  assert.equal(result.appointmentVerified, false);
+  assert.deepEqual(f.calls, once);
 });
 
 test('permission lost during final CRM read prevents confirmation even when both records persisted', async t => {
