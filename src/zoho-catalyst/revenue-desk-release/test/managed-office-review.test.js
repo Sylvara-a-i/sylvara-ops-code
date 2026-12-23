@@ -2,7 +2,9 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { reviewOfficeShift, reviewBackupChange } = require('../lib/managed-office-review');
+const { reviewOfficeShift, reviewBackupChange, reviewMonthlyPerformance,
+  isCurrentMonthlyPerformance } = require('../lib/managed-office-review');
+const { monthlyFixture } = require('./helpers/managed-office-review');
 const { locationFixture } = require('./helpers/launch-setup');
 const { officeFixture } = require('./helpers/office-follow-through');
 
@@ -539,4 +541,171 @@ test('a restored rule, another line or an out-of-date office view cannot authori
   await f.site.choose(0);
   f.site.accept();
   await assert.rejects(reviewOfficeShift(await f.site.verify(), await office.snapshot()), /requires review/);
+});
+
+test('a closed period separates calls, distinct requests, backup work and unverified outcomes', async () => {
+  const { office, refresh, now } = await monthlyFixture();
+  const { calls } = office.source;
+  const [first] = calls;
+  const add = (id, category, extra) => calls.push(office.call(id, category, {
+    requestId: 'request-' + id, issueRef: 'issue-' + id, ...extra }));
+  calls.push(office.call('repeat', 'service_request', first.details));
+  add('truck', 'existing_job', { reason: 'arrival', jobRef: 'original-job' });
+  for (const id of ['open', 'unknown', 'closed']) add(id, 'service_request');
+  for (const flag of ['likely_spam', 'wrong_number', 'sales_pitch']) add(flag, flag);
+  add('unclassified', 'uncertain', { reason: 'unsure' });
+  add('outside', 'unsuitable', { reason: 'outside', eligibility: 'outside_area' });
+  office.adjust({ action: 'claim', actorId: 'supervisor' });
+  office.adjust({ action: 'office_booking', appointmentRef: 'visit', source: 'customer_crm' });
+  office.adjust({ action: 'unknown', requestId: 'request-unknown' });
+  office.adjust({ action: 'close', requestId: 'request-closed' });
+  calls.push(structuredClone(first));
+  const report = await refresh();
+  const s = report.summary;
+  assert.equal(s.connectedCalls, 11);
+  assert.equal(s.byReason.reduce((count, row) => count + row.calls, 0), 11);
+  assert.deepEqual([s.eligibleRequests, s.repeatCalls, s.existingJobCalls, s.unclassifiedCalls, s.unsuitableCalls],
+    [4, 1, 1, 1, 1]);
+  assert.deepEqual([s.flaggedCalls, s.likelySpamCalls, s.wrongNumberCalls, s.salesPitchCalls], [3, 1, 1, 1]);
+  assert.deepEqual([s.visitsBooked, s.bookedByOffice, s.verifiedAiBookings, s.openCallbacks, s.closedWithoutBooking,
+    s.unknownOutcomes, s.overdue], [1, 1, 0, 1, 1, 1, 0]);
+  assert.deepEqual([s.backupInterventions, s.requestsWithBackup, s.backupNotificationDelivery], [1, 1, null]);
+  assert.equal(s.firstOfficeAction.observed, 3);
+  assert.equal(s.firstOfficeAction.unknown, 1);
+  const acted = [first, calls.find(c => c.callId === 'unknown'), calls.find(c => c.callId === 'closed')];
+  assert.equal(s.firstOfficeAction.averageMs, acted.reduce((sum, c) => sum + now() - c.connectedAt, 0) / acted.length);
+  assert.equal(s.paidJobs, null);
+  assert.equal(s.collections, null);
+  assert.equal(report.change, null);
+  assert.equal(report.nextStep, 'investigate_with_office');
+  assert.equal(report.deliveryAuthorized, false);
+  assert.ok(await isCurrentMonthlyPerformance(report));
+  for (const token of ['contact-one', 'original-job', 'supervisor', 'dispatcher', 'request-open', 'evidence-']) {
+    assert.equal(JSON.stringify(report).includes(token), false);
+  }
+});
+
+test('the historical backup role follows the claim, not a later assignment or duplicate receipt', async () => {
+  const { office, now, refresh } = await monthlyFixture();
+  const dueAt = now() + minute;
+  office.adjust({ action: 'claim', actorId: 'dispatcher' });
+  office.adjust({ action: 'assign', ownerId: 'lead', backupOwnerId: 'dispatcher', dueAt });
+  assert.equal((await refresh()).summary.backupInterventions, 0);
+  const claim = office.adjust({ action: 'claim', actorId: 'dispatcher' });
+  office.adjust({ action: 'assign', ownerId: 'dispatcher', backupOwnerId: 'other', dueAt });
+  office.adjust({ action: 'claim', actorId: 'other' });
+  const before = await refresh();
+  office.source.changeIds.push(claim.evidenceId);
+  office.changes.push(structuredClone(claim));
+  const { summary, revision } = await refresh();
+  assert.equal(revision, before.revision);
+  assert.deepEqual([summary.backupInterventions, summary.requestsWithBackup, summary.backupNotificationDelivery],
+    [2, 1, null]);
+  assert.equal(summary.openCallbacks, 1);
+});
+
+test('the monthly view includes the approved fix but counts only calls in the reviewed period', async () => {
+  const { f, monday, evidence } = await managedCase();
+  monday.backup();
+  monday.office.adjust({ action: 'close', actorId: 'supervisor' });
+  const { source } = monday.office;
+  source.endAt = source.startAt + 31 * day;
+  f.advanceTo(source.endAt);
+  const shift = await monday.inspect();
+  const change = await reviewBackupChange({ ...evidence, next: shift });
+  const { scope, periodId, startAt, endAt } = source;
+  const period = { scope, periodId, startAt, endAt, reportDestinationId: monday.plan.reportDestinationId };
+  const report = await reviewMonthlyPerformance({ shift, period, change });
+  assert.equal(report.summary.connectedCalls, 1);
+  assert.equal(report.summary.backupInterventions, 1);
+  assert.equal(report.change.finding, 'unclaimed_at_deadline');
+  assert.equal(report.change.approvedBy, f.site.approval.approvedBy);
+  assert.equal(report.change.approvedAt, f.site.approval.approvedAt);
+  assert.ok(report.change.backupClaimedAt >= report.change.dueAt);
+  assert.ok(report.change.retestedAt > report.change.approvedAt);
+  assert.deepEqual([report.change.priorMinutes, report.change.backupMinutes], [45, 10]);
+  assert.equal(report.change.retest, 'backup_claimed_before_deadline');
+  assert.equal(report.change.recurrence, 'none_in_reviewed_requests');
+  assert.equal(report.nextStep, 'continue_business_day_review');
+  assert.ok(Object.isFrozen(report.change));
+  assert.notEqual(report.revision, (await reviewMonthlyPerformance({ shift, period })).revision);
+  await assert.rejects(reviewMonthlyPerformance({ shift, period, change: { ...change } }), /requires review/);
+  await assert.rejects(reviewMonthlyPerformance({ shift: await monday.inspect(), period, change }), /requires review/);
+  f.site.approval.approvedBy = 'a'.repeat(64);
+  assert.equal(await isCurrentMonthlyPerformance(report), false);
+  await assert.rejects(reviewBackupChange({ ...evidence, next: await monday.inspect() }), /requires review/);
+});
+
+test('a monthly report binds the original company, location, closed period and approved audience', async () => {
+  const { shift, report, period, office, plan, refresh } = await monthlyFixture();
+  const { scope } = period;
+  assert.ok([report, report.period, report.period.scope, report.summary, report.summary.firstOfficeAction]
+    .every(Object.isFrozen));
+  const other = await monthlyFixture(scope.companyId, 'other-location');
+  assert.notEqual(other.report.revision, report.revision);
+  for (const altered of [other.period, { ...period, scope: { ...scope, companyId: 'other-company' } },
+    { ...period, scope: { ...scope, profile: 'free_test' } }, { ...period, periodId: 'earlier' },
+    { ...period, reportDestinationId: 'other' }, { ...period, startAt: period.startAt + 1 },
+    { ...period, endAt: period.endAt - 1 }]) {
+    await assert.rejects(reviewMonthlyPerformance({ shift, period: altered }), /requires review/);
+  }
+  await assert.rejects(reviewMonthlyPerformance({ shift: { ...shift }, period }), /requires review/);
+  assert.equal(await isCurrentMonthlyPerformance({ ...report }), false);
+  office.source.endAt += 1;
+  const open = await reviewOfficeShift(plan, await office.snapshot());
+  await assert.rejects(reviewMonthlyPerformance({ shift: open, period: { ...period, endAt: office.source.endAt } }),
+    /requires review/);
+  office.source.endAt = period.endAt;
+  office.source.calls.length = 0;
+  office.source.complete = false;
+  await assert.rejects(refresh, /requires review/);
+  office.source.complete = true;
+  const empty = await refresh();
+  assert.equal(empty.summary.connectedCalls, 0);
+  assert.equal(empty.summary.firstOfficeAction.averageMs, null);
+  assert.equal(empty.summary.collections, null);
+});
+
+test('a later read preserves identical facts and invalidates a replaced source at equal totals', async () => {
+  const { office, site, advance, report, refresh, period, shift } = await monthlyFixture();
+  assert.match(report.revision, /^[a-f0-9]{64}$/);
+  advance(1);
+  const current = await refresh();
+  assert.equal(current.revision, report.revision);
+  office.source.calls[0].details.contactRef = 'corrected';
+  assert.equal(await isCurrentMonthlyPerformance(report), false);
+  await assert.rejects(reviewMonthlyPerformance({ shift, period }), /requires review/);
+  const replacement = await refresh();
+  assert.deepEqual(replacement.summary, current.summary);
+  assert.notEqual(replacement.revision, report.revision);
+  site.approval.approvedBy = 'b'.repeat(64);
+  assert.equal(await isCurrentMonthlyPerformance(replacement), false);
+  const updated = await refresh();
+  assert.notEqual(updated.revision, replacement.revision);
+  site.release.permission = 'withdrawn';
+  assert.equal(await isCurrentMonthlyPerformance(updated), false);
+});
+
+test('a late claim or a crossed deadline during the final setup read withholds the prior report', async () => {
+  for (const change of ['deadline', 'claim']) {
+    const { office, site, period, now, advance } = await monthlyFixture();
+    office.source.calls[0].details.backupAt = now() + 1;
+    const read = site.readers.readRelease;
+    let remaining;
+    site.readers.readRelease = async (...args) => {
+      const rows = await read(...args);
+      if (remaining && --remaining === 0) {
+        if (change === 'deadline') advance(1);
+        else office.adjust({ action: 'claim' });
+      }
+      return rows;
+    };
+    const shift = await reviewOfficeShift(await site.verify(), await office.snapshot());
+    const report = await reviewMonthlyPerformance({ shift, period });
+    assert.ok(await isCurrentMonthlyPerformance(report));
+    remaining = 4; // Two release observations on either side of the office snapshot.
+    assert.equal(await isCurrentMonthlyPerformance(report), false);
+    assert.equal(remaining, 0);
+    await assert.rejects(reviewMonthlyPerformance({ shift, period }), /requires review/);
+  }
 });

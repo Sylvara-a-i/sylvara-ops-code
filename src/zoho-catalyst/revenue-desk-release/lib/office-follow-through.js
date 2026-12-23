@@ -150,6 +150,7 @@ function validateCalls(source, scope, callSource) {
 // the office snapshot. Do not add staff details to report history or
 // change the version of an already reviewed record.
 const assignments = new WeakMap();
+const backupClaims = new WeakSet();
 
 function audit(row, action, at) {
   const event = { evidenceId: row.evidenceId, source: row.source ?? 'call', actorId: row.actorId ?? null, action, at,
@@ -368,7 +369,13 @@ function applyChange(r, row) {
     r.state = dispositions[row.action];
     if (row.action === 'reopen') r.claimedBy = null;
   }
-  r.history.push(audit(row, row.action, row.at));
+  const event = audit(row, row.action, row.at);
+  // A later assignment can change both roles. Preserve who claimed at the
+  // time without changing any historical snapshot or exposing staff fields.
+  if (row.action === 'claim' && r.scope.profile === 'launch_v1' && row.actorId === r.backupOwnerId) {
+    backupClaims.add(event);
+  }
+  r.history.push(event);
 }
 
 function project(requests, at) {
@@ -636,6 +643,7 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
 }
 
 module.exports = { classifyOfficeCall, createOfficeFollowThrough, matchesPilotAssignment,
+  isBackupClaim: value => backupClaims.has(value),
   isOfficeSnapshot: value => receipts.has(value),
   isCurrentOfficeSnapshot: async (value, beforeMs = Infinity) =>
     receipts.has(value) && receipts.get(value)(value, beforeMs) };

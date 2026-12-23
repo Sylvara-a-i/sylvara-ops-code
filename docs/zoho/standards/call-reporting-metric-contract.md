@@ -4,11 +4,15 @@
 
 - Repository status: **Proposed**
 - Live Catalyst datasets: **Unknown**
-- Free-test internal reporting: **Catalyst client/deployment query plus sanitized CSV; runtime readback required**
-- Live Zoho Analytics model, reports, schedules, and access controls: **Deferred and not an internal-test dependency**
+- Internal diagnostic: **Scoped Catalyst query with reviewed CSV**
+- Assisted Results Review: **Independent source and Analytics reconciliation, exact private reports and authorized recipient evidence required**
+- Live model, schedules and access controls: **Require independent verification**
 - Customer-facing use: **Not authorized by this document**
 
-This standard defines the minimum reproducible contract for Sylvara call and outcome reporting. For the free-test MVP, Catalyst canonical rows plus client/deployment-scoped query and sanitized CSV are authoritative. The general [Zoho Analytics standard](analytics.md) applies only if a later decision adds Analytics. [ADR 0006](../../adr/0006-shared-seven-day-monitor-with-client-number-isolation.md) is authoritative for the MVP.
+Use the [current release criteria](../../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
+and [Zoho Analytics standard](analytics.md) for reporting. The internal CSV
+in [ADR 0006](../../adr/0006-shared-seven-day-monitor-with-client-number-isolation.md)
+is retained for historical comparison. It cannot establish a Results Review.
 
 A report is evidence about a bounded workflow. It is not transactional truth and it does not prove a booking, completed job, invoice, payment, or recovered revenue unless the metric is reconciled to the authoritative system that owns that outcome.
 
@@ -104,8 +108,8 @@ Do not create overlapping high-level outcomes or count one call in two outcome t
 ### Total Calls Handled And Limit Progress
 
 - `Total Calls Handled` counts distinct finalized opaque Call Keys within the immutable Client ID and Deployment ID partitions.
-- Pre-call eligibility requires the durable handled count to be below 25; the MVP has no reservation state.
-- The unique call that changes the count from 24 to 25 marks the deployment completed. Calls already in flight may finish and increase the final total above 25.
+- Keep the historical finalized count separate from current admission. An approved test stops admitting new calls at the earlier of the elapsed limit or the 25th distinct accepted connection. Count repeats and connected spam. Exclude retries and staff pickups before connection.
+- Allow already admitted calls to settle. Show any overshoot. A closed admission gate cannot prove that the original route has been restored.
 - Operational evidence shows handled count, limit (25), remaining count before the threshold, and `in_flight_overshoot = max(handled_count - 25, 0)` after it.
 - Report overshoot honestly and explain that it represents calls already admitted before the threshold became visible. Do not claim an exact concurrency cap.
 - Replay changes none of these values.
@@ -260,7 +264,7 @@ Each step has its own source, timestamp, and verification state. A later step ma
 
 ## Free-Test Or Evaluation Report
 
-The first internal report for a bounded evaluation is a manually generated and reviewed Catalyst query/CSV export. A free-test report uses simple per-client metrics:
+Use the scoped Catalyst export for internal diagnosis. Review these measures for one company at a time.
 
 - total calls handled;
 - potential jobs and urgent potential jobs;
@@ -274,7 +278,11 @@ The first internal report for a bounded evaluation is a manually generated and r
 
 Do not include raw transcripts, recordings, caller phone numbers, caller addresses, recipient email addresses, unrestricted call-detail exports, or an unverified revenue claim.
 
-Zoho Analytics, CRM mutation, scheduled delivery, dashboards, and a client portal are outside the internal MVP. Their absence is not an internal Development phone-test blocker.
+Keep the isolated phone check independent of Analytics and delivery.
+For the assisted release, match the original CRM journey, accepted
+connections, Analytics cohort and private report pair before handoff.
+Verify restoration, the selected schedule and the signed audience.
+A missing link holds the review. No automatic delivery is authorized.
 
 A recommendation may be:
 
@@ -284,7 +292,12 @@ A recommendation may be:
 
 ## Paid Monthly Report
 
-After repeated clean manual cycles, a paid-client report may include:
+Launch requires one [Monthly Performance Report](../../product/free-revenue-leak-test-release-contract.md#monthly-performance-report)
+per agreed period using the office review. Keep appointments by source,
+open, closed and unknown outcomes, overdue actions and backup interventions
+distinct. Verify any approved change, retest and recurrence against comparable
+work. Distinguish the exact document sent, the receipt and confirmed
+inspection. Additional metrics below need their own evidence.
 
 - eligible-call volume and completion rate;
 - qualified-opportunity rate;
@@ -338,7 +351,7 @@ Every Catalyst query and CSV export requires immutable `Client ID` and `Deployme
 
 ## Privacy And Export Boundary
 
-The Catalyst query and CSV include only the columns required to calculate and present approved metrics. If Analytics is added later, the same minimum-data rule applies.
+Catalyst queries, exports and Analytics include only the fields required for the approved metrics.
 
 Excluded by default:
 

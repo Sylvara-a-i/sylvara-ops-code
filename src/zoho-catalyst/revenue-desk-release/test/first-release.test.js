@@ -38,7 +38,7 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates['v0.4'].isolated_profile, 'sales_demo_v04');
   assert.equal(gates['v0.4'].requires_deal_or_subscription, false);
   const candidate = gates['v0.4'].native_candidate;
-  assert.equal(gates.revision, 4);
+  assert.equal(gates.revision, 5);
   for (const profile of [require('../release-contract.json'), require('../setup-journey-release-contract.json'),
     require('../free-test-journey-core-v1-release-contract.json')]) {
     // Each generated manifest must bind the authoritative product revision.
@@ -96,7 +96,7 @@ test('only accepted monthly Launch terms can progress to manual paid review', ()
   assert.deepEqual(Object.keys(names), capabilities);
   assert.deepEqual(Object.values(names), [
     'Flexible Coverage', 'Spam Filtering', 'Calendar Booking', 'CRM Integration',
-    'Job Screening', 'Call Transfers', 'Callback Reviews',
+    'Job Screening', 'Call Transfers', 'Callback Reviews', 'Monthly Performance Report',
   ]);
   assert.deepEqual(review, {
     eligible_plan: 'Launch', basis: 'per_location', frequency: 'monthly', meter: 'connected_ai_conversation',
@@ -111,11 +111,11 @@ test('only accepted monthly Launch terms can progress to manual paid review', ()
 test('only paid Launch requires one independently verified calendar and CRM pairing', () => {
   const launch = gates['v1.0'];
   assert.deepEqual(gates.receipts, {
-    previous_revision: 3, previous_scope: 'historical_only', allow_automatic_promotion: false,
+    previous_revision: 4, previous_scope: 'historical_only', allow_automatic_promotion: false,
   });
   assert.deepEqual(launch.capabilities, [
     'coverage', 'spam_review', 'calendar_booking', 'crm_integration',
-    'qualification', 'warm_transfer', 'managed_review',
+    'qualification', 'warm_transfer', 'managed_review', 'monthly_performance_report',
   ]);
   assert.deepEqual(launch.appointments, {
     supported_pairings: 1,
@@ -144,6 +144,7 @@ test('only paid Launch requires one independently verified calendar and CRM pair
     'office_owner_backup_and_overdue_recovery',
     'approved_rule_change_retest_and_recurrence_review',
     'monthly_owner_review_with_verified_outcomes_and_unknowns',
+    'one_private_performance_report_for_the_agreed_period',
     'billing_webhook_contained_or_verified_sync_only',
     'subscription_usage_invoice_and_books_reconciliation',
     'private_reporting_and_support_cost_review',
@@ -158,6 +159,27 @@ test('only paid Launch requires one independently verified calendar and CRM pair
     assert.equal(profile.billing_mode, 'disabled');
   }
   assert.ok(product.out_of_scope.includes('booking')); // The existing installation cannot grant a paid capability.
+});
+
+test('the monthly report reuses the paid office review without enabling delivery or widening the test', () => {
+  assert.deepEqual(gates['v1.0'].monthly_performance_report, {
+    source: 'managed_review',
+    scope: 'one_location_one_agreed_period',
+    requires: [
+      'distinct_accepted_calls_and_reconciled_reasons',
+      'eligible_requests_and_bookings_by_source',
+      'open_closed_overdue_and_unknown_outcomes',
+      'current_jobs_repeats_and_likely_spam',
+      'backup_intervention_and_approved_change_history',
+      'retest_recurrence_and_next_action',
+      'independent_send_receipt_and_inspection_evidence',
+    ],
+    missing_payment_evidence: 'unknown',
+    delivery_enabled: false,
+  });
+  for (const release of ['v0.4', 'v0.5']) {
+    assert.equal(gates[release].monthly_performance_report, undefined);
+  }
 });
 
 test('callback trials and private demonstrations have no appointment authority', () => {

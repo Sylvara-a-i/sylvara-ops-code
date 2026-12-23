@@ -23,6 +23,11 @@ the exact schedule and answering priority on each line. Keep the office
 in charge of follow-up. A handled call alone cannot establish a missed job.
 Only Launch is in scope for paid v1. It requires the
 [verified appointment and office workflow](free-revenue-leak-test-release-contract.md#paid-workflow).
+The [Monthly Performance Report](free-revenue-leak-test-release-contract.md#monthly-performance-report)
+uses the same office history as the callback review. Show the owner which
+appointments the office booked, which saves were independently confirmed,
+what still needs attention and who will act next. A report sample cannot
+establish delivery, customer results or payment.
 Bind the accepted base, allowance, per-minute rate, policy revision,
 effective period, location and separate setup agreement. Keep the same
 recurring terms each month. Changing the schedule, priority, setup

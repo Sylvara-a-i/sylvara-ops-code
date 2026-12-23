@@ -1,12 +1,16 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: same } = require('node:util');
-const { isCurrentSetup, isVerifiedSetup } = require('./launch-setup');
+const { exact } = require('./carrier-evidence');
+const { currentSetupExpiry, isVerifiedSetup, setupApproval } = require('./launch-setup');
 const { localWindow } = require('./coverage-rules');
-const { isCurrentOfficeSnapshot, isOfficeSnapshot } = require('./office-follow-through');
+const { isBackupClaim, isCurrentOfficeSnapshot, isOfficeSnapshot } = require('./office-follow-through');
 const { summarizeOffice } = require('./pilot-results-review');
 
 const shifts = new WeakMap();
+const changes = new WeakMap();
+const reports = new WeakMap();
 const minute = 60000;
 
 function check(ok) {
@@ -14,7 +18,11 @@ function check(ok) {
 }
 
 async function current(plan, office, beforeMs) {
-  check(await isCurrentSetup(plan) && await isCurrentOfficeSnapshot(office, beforeMs) && await isCurrentSetup(plan));
+  const first = await currentSetupExpiry(plan);
+  check(first !== null && await isCurrentOfficeSnapshot(office, Math.min(beforeMs, first)));
+  const last = await currentSetupExpiry(plan);
+  check(last !== null);
+  return Math.min(first, last, beforeMs);
 }
 
 // The office keeps the contact and the work. This read-only list directs a
@@ -58,7 +66,7 @@ async function reviewOfficeShift(plan, office) {
     attention.push(Object.freeze({ requestId, dueAt, flags: Object.freeze([...flags].sort()),
       reviewer: escalate ? backupOwnerId : (claimedBy ?? ownerId) }));
   }
-  await current(plan, office, beforeMs);
+  beforeMs = await current(plan, office, beforeMs);
   attention.sort((a, b) => a.dueAt - b.dueAt || a.requestId.localeCompare(b.requestId));
   const flagged = new Set(attention.map(row => row.requestId));
   const sample = office.calls.find(c => c.category === 'service_request' && !flagged.has(c.requestId));
@@ -82,6 +90,7 @@ function followThrough(start, end, id, late) {
     && request.ownerId === before.plan.ownerId && item.reviewer === before.plan.backupOwnerId
     && before.office.periodId === after.office.periodId && before.office.asOf < after.office.asOf
     && before.plan.revision.ruleVersion === after.plan.revision.ruleVersion
+    && same(setupApproval(before.plan), setupApproval(after.plan))
     && before.plan.activationReference === after.plan.activationReference
     && before.plan.effectiveAt === after.plan.effectiveAt && before.plan.effectiveAt <= deadline.start
     && deadline.backupAt === Math.min(deadline.dueAt, deadline.start + before.plan.backupMinutes * minute)
@@ -149,6 +158,7 @@ async function reviewBackupChange({ missed, resolved, requestId, retest, acknowl
     && revised.revision.at >= recovery.office.asOf
     && exercise.history.at(-1).at < timing.start + previous.backupMinutes * minute
     && revised.revision.ruleVersion === later.plan.revision.ruleVersion
+    && same(setupApproval(revised), setupApproval(later.plan))
     && revised.approvedAt === later.plan.approvedAt && revised.effectiveAt === later.plan.effectiveAt
     && later.office.asOf > receipt.office.asOf
     && trial.office.requests.length === 1 && new Set([first, trial, later].map(step => step.office.periodId)).size === 3);
@@ -190,14 +200,109 @@ async function reviewBackupChange({ missed, resolved, requestId, retest, acknowl
     const bookedInTime = action?.action === 'office_booking' && action.at < dueAt;
     if (!received && !resolvedInTime && !bookedInTime) missedAgain++;
   }
-  await current(later.plan, later.office, beforeMs);
+  beforeMs = await current(later.plan, later.office, beforeMs);
   const recurrence = missedAgain ? 'repeated' : reviewed ? 'none_in_reviewed_requests' : 'insufficient_evidence';
-  return Object.freeze({ finding: 'unclaimed_at_deadline',
+  const result = Object.freeze({ finding: 'unclaimed_at_deadline',
     recovery: original.bookingStatus === 'office' ? 'backup_claimed_dispatcher_booked' : 'backup_claimed_and_closed',
     change: Object.freeze({ priorMinutes: previous.backupMinutes, backupMinutes: revised.backupMinutes }),
     retest: 'backup_claimed_before_deadline', recurrence, reviewed, missedAgain, summary: next.summary,
     nextStep: missedAgain || next.attention.length ? 'investigate_with_office' : 'continue_business_day_review',
     deliveryAuthorized: false });
+  // Keep the retest separate from customer totals. Only this exact later
+  // observation may use the comparison, including its earlier refresh time.
+  changes.set(result, { next, beforeMs, versions: history.map(step => step.office.version),
+    priorApproval: setupApproval(previous), dueAt: first.deadlines.get(requestId).dueAt,
+    claimedAt: original.history.at(-2).at, resolvedAt: original.history.at(-1).at,
+    retestedAt: exercise.history.at(-1).at });
+  return result;
 }
 
-module.exports = { reviewOfficeShift, reviewBackupChange };
+function monthlySummary(shift, office, deadlines) {
+  const totals = shift.summary;
+  // Each connected call belongs to one group. Current-job calls are already
+  // counted individually, so only new work contributes to repeatCalls.
+  check(totals.byReason.reduce((n, row) => n + row.calls, 0) === totals.connectedCalls
+    && totals.connectedCalls === totals.eligibleRequests + totals.repeatCalls + totals.existingJobCalls
+      + totals.unsuitableCalls + totals.flaggedCalls + totals.unclassifiedCalls
+    && totals.unknownOutcomes >= 0);
+  const flags = category => office.flagged.filter(call => call.category === category).length;
+  let backupInterventions = 0, requestsWithBackup = 0, observed = 0, elapsed = 0;
+  for (const request of office.requests) {
+    const claims = request.history.filter(isBackupClaim).length;
+    backupInterventions += claims;
+    if (claims) requestsWithBackup++;
+    if (request.category !== 'service_request') continue;
+    const first = request.history.find(event => event.source === 'office' || event.action === 'office_booking');
+    if (first) {
+      elapsed += first.at - deadlines.get(request.requestId).start;
+      observed++;
+    }
+  }
+  check(Number.isSafeInteger(elapsed) && elapsed >= 0);
+  return Object.freeze({ ...totals, likelySpamCalls: flags('likely_spam'), wrongNumberCalls: flags('wrong_number'),
+    salesPitchCalls: flags('sales_pitch'), visitsBooked: totals.bookedByOffice + totals.verifiedAiBookings,
+    backupInterventions, requestsWithBackup, backupNotificationDelivery: null,
+    firstOfficeAction: Object.freeze({ observed, unknown: totals.eligibleRequests - observed,
+      averageMs: observed ? elapsed / observed : null }) });
+}
+
+function matchesPeriod(period, expected) {
+  return exact(period, Object.keys(expected)) && exact(period.scope, Object.keys(expected.scope))
+    && same(period, expected);
+}
+
+async function currentReport(plan, office, beforeMs) {
+  const deadline = await current(plan, office, beforeMs);
+  // A claim, a correction or an alert threshold can arrive during the
+  // last installation read. Never reuse an earlier office observation.
+  check(await isCurrentOfficeSnapshot(office, deadline));
+  return deadline;
+}
+
+/** A read-only owner view. The trusted host pins the agreed period and
+ * destination independently. Neither a claim nor this report proves delivery.
+ */
+async function reviewMonthlyPerformance(input) {
+  check(exact(input, ['shift', 'period']) || exact(input, ['shift', 'period', 'change']));
+  const { shift, period, change = null } = input;
+  const evidence = shifts.get(shift);
+  check(evidence);
+  const { plan, office, deadlines } = evidence;
+  const { scope, periodId, startAt, endAt } = office;
+  const pin = Object.freeze({ scope, periodId, startAt, endAt, reportDestinationId: plan.reportDestinationId });
+  check(scope.profile === 'launch_v1' && office.observedAt >= endAt && matchesPeriod(period, pin));
+  const approved = setupApproval(plan);
+  const comparison = changes.get(change);
+  check(change === null || comparison?.next === shift);
+  const managed = comparison ? Object.freeze({ finding: change.finding, dueAt: comparison.dueAt,
+    backupClaimedAt: comparison.claimedAt, recovery: change.recovery, resolvedAt: comparison.resolvedAt,
+    ...change.change, approvedBy: approved.approvedBy, approvedAt: approved.approvedAt,
+    retest: change.retest, retestedAt: comparison.retestedAt, recurrence: change.recurrence,
+    reviewed: change.reviewed, missedAgain: change.missedAgain }) : null;
+  const summary = monthlySummary(shift, office, deadlines);
+  const nextStep = managed?.missedAgain || shift.attention.length || summary.unknownOutcomes || summary.unclassifiedCalls
+    ? 'investigate_with_office' : summary.openCallbacks ? 'check_open_callbacks' : 'continue_business_day_review';
+  const beforeMs = await currentReport(plan, office, comparison?.beforeMs ?? evidence.beforeMs);
+  check(input.shift === shift && input.period === period && matchesPeriod(period, pin) && (input.change ?? null) === change);
+  // A fresh read of identical facts keeps its revision. Replaced source
+  // records or a different approval must change it even at equal counts.
+  const { asOf, ...facts } = summary;
+  const revision = createHash('sha256').update(JSON.stringify(['managed-month/1', pin,
+    plan.activationReference, plan.revision.ruleVersion, plan.effectiveAt, approved,
+    office.version, facts, managed, comparison?.versions, comparison?.priorApproval, nextStep])).digest('hex');
+  const report = Object.freeze({ period: pin, revision, summary, change: managed, nextStep, deliveryAuthorized: false });
+  reports.set(report, { plan, office, beforeMs });
+  return report;
+}
+
+async function isCurrentMonthlyPerformance(report) {
+  const evidence = reports.get(report);
+  if (!evidence) return false;
+  const { plan, office, beforeMs } = evidence;
+  try {
+    await currentReport(plan, office, beforeMs);
+    return true;
+  } catch { return false; }
+}
+
+module.exports = { reviewOfficeShift, reviewBackupChange, reviewMonthlyPerformance, isCurrentMonthlyPerformance };

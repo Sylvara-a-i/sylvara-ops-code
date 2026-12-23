@@ -10,7 +10,7 @@ Approval alone never activates the route or starts the clock. The clock begins o
 
 ## First release acceptance
 
-Use revision 4 of `release_acceptance` in the JSON contract for the three
+Use revision 5 of `release_acceptance` in the JSON contract for the three
 product checkpoints. Earlier receipts stay attached to their original
 revision. A previous callback or handoff cannot establish a paid booking.
 The unchanged `out_of_scope` list limits the existing installation. Paid
@@ -123,35 +123,59 @@ plan changes disabled.
 
 ### Paid workflow
 
-1. Verify each supported routing mode against the actual carrier. Check local
+1. **Flexible Coverage.** Verify each mode with the actual carrier. Check local
    time, holidays, simultaneous callers, staff pickup, loops and restoration.
    Leave unsupported modes off. Exercise two companies at once on one build.
-2. Separate likely spam, sales calls and wrong numbers from actionable
-   requests. Allow corrections without dropping a connection from usage.
-3. Confirm intent, corrected contact, area, property, job and timing. Keep
-   existing visits with the dispatcher. Escalate sensitive and urgent work.
-   Never promise an arrival, dispatch or price.
-4. Qualify one calendar and CRM pairing for approved routine work. Offer a
+2. **Spam Filtering.** Separate likely spam and wrong numbers from actionable
+   requests. Flag sales pitches. Allow corrections without changing usage.
+3. **Calendar Booking.** Qualify one calendar and CRM pairing. Offer a
    currently available window under the approved duration, buffers, hours,
    travel and capacity rules. Require an explicit choice and a fresh check.
-   Protect both the request and slot from simultaneous claims. Save the
-   appointment and linked CRM update once. Preserve staff edits. Confirm a
-   visit only after independent reads match both originals. An estimate stays
-   an estimate. On a partial save, outage or lost reply, assign the exception
+   Protect the slot and request from simultaneous claims. Book only approved
+   routine work. Keep a declined or unavailable slot unconfirmed.
+4. **CRM Integration.** Save the appointment and linked CRM update once.
+   Preserve staff edits. Confirm a visit only after independent reads
+   match both originals. Keep an estimate distinct from a repair.
+   On a partial save, outage or lost reply, assign the exception
    to the office and reconcile without promising a time or replaying a create.
-5. Verify the approved destination leg, actual bridge and human acceptance
+5. **Job Screening.** Confirm intent, corrected contact, area, property, job
+   and timing before offering a slot. Keep existing visits with the dispatcher.
+   Escalate sensitive and urgent work. Never promise arrival, dispatch or price.
+6. **Call Transfers.** Verify the approved leg, bridge and human acceptance
    before reporting a transfer. Keep unresolved work visible to an owner and
    backup. The office makes callbacks.
-6. Check unclaimed work, overdue callbacks, failed transfers, uncertain saves
-   and ordinary calls on the agreed schedule. Record the cause, approved
-   change, retest and recurrence. Review counts and unresolved outcomes with
-   the owner monthly. Distinguish office bookings, verified automated visits,
-   completed jobs and confirmed collections. Record absent evidence explicitly.
+7. **Callback Reviews.** Check unclaimed work, overdue callbacks, failed
+   transfers, uncertain saves and ordinary calls on the agreed schedule.
+   Record the cause, approved change, retest and recurrence. Preserve who
+   took over and when, even if the dispatcher later booked the visit.
+8. **[Monthly Performance Report](#monthly-performance-report).** Use the
+   same review with the owner. Prove the reviewed version reached the right
+   recipient. Record the next action and keep every unknown visible.
 
 Stop the affected path on cross-company access, an unauthorized action,
 a false confirmation, a duplicate or unexplained usage. Retain original
 claims, resolve uncertain effects independently and verify the last approved
 configuration before resuming.
+
+### Monthly Performance Report
+
+For each agreed paid period, use one private view of the location's verified
+office history. Reconcile accepted calls by reason with distinct eligible
+requests, current jobs, repeat contacts, suspected spam and unresolved
+classifications. Separate office bookings from independently verified
+automated bookings. Show open callbacks, overdue work, closures and
+unknown outcomes. Keep completed work and collections unknown without
+independent evidence. Do not infer revenue or project a quiet period.
+
+Show the operator's finding, backup intervention, approved change, retest,
+recurrence and next action where observed. Exclude rehearsals from results.
+Keep delivery, receipt and inspection separate. Require each observation
+to identify the same company, location, period, report revision and
+authorized recipient. Hold a changed source or uncertain delivery for
+review without resending. A test report or a portal login cannot satisfy
+this requirement. Existing delivery permissions stay unchanged.
+
+### Setup and release safeguards
 
 The single-Deal setup variant replaces the ordered Composite write only when
 the related records already match the approved prefill. The normal path stays
@@ -238,7 +262,7 @@ The 2026-08-24 sanitized metadata summary proves only its historical 17-field co
 
 `revenue_desk_call_gateway` and `revenue_desk_call_worker` are the only call-runtime functions for both `free_test` and `paid_service` engagements. Routing is selected through immutable, versioned deployment configuration containing the required engagement, profile, plan, version, status, approval, limit, billing, number-ownership, environment, and source-revision fields.
 
-The existing free-test capability profile limits intake to its original after-hours and overflow modes for seven days or 25 connected calls. Revision 4 requires a separately verified path for any wider schedule. The existing profile still prohibits booking, dispatch, SMS, payment and paid-product actions.
+The existing free-test capability profile limits intake to its original after-hours and overflow modes for seven days or 25 connected calls. The [current schedule criteria](#assisted-test-schedules) require separate verification for any wider schedule. The existing profile still prohibits booking, dispatch, SMS, payment and paid-product actions.
 
 The paid-service profiles are `launch_v1`, `growth_v1`, and `scale_v1`. Each exists only as Disabled and Draft and cannot route calls or activate Launch, Growth, or Scale behavior in this release. Unknown, unpublished, disabled, or engagement-mismatched profiles fail closed.
 

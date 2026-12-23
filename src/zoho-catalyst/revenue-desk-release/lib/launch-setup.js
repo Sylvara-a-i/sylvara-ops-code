@@ -215,5 +215,14 @@ async function currentSetupExpiry(assessment) {
   return current ? Math.min(assessment.validUntil, current.validUntil) : null;
 }
 
-module.exports = { createLaunchSetup, currentSetupExpiry, isVerifiedSetup: value => versions.has(value),
+// The managed review needs the original company decision even when a
+// replacement approval has the very same revision and timestamp.
+function setupApproval(assessment) {
+  const proof = versions.get(assessment);
+  if (!proof) return null;
+  const { approvalId, approvedBy, approvedAt } = proof.approval;
+  return Object.freeze({ approvalId, approvedBy, approvedAt });
+}
+
+module.exports = { createLaunchSetup, currentSetupExpiry, setupApproval, isVerifiedSetup: value => versions.has(value),
   isCurrentSetup: async value => (await currentSetupExpiry(value)) !== null };
