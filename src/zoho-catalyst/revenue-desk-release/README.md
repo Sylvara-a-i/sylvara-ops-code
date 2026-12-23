@@ -169,6 +169,14 @@ request identity. Corrections and spam review do not change the count or
 duration of accepted connections. Keep work without a confirmed contact
 in the review queue. Office-recorded bookings are staff outcomes only.
 
+For a new Development reader, pass `callSource: 'canonical'` to
+`createOfficeFollowThrough`. Use only the nine required analysis fields
+from the call worker and the reviewed non-service reason. Never project
+raw speech, credentials or a callback number into this reader. Do not mix
+a supplied category with canonical facts. Keep previous reviewed records
+on their original reader. Incomplete or contradictory classifications
+stay with a person. A verified correction retains the original evidence.
+
 **Office actions.** Bind [one office record](lib/office-actions.js) with
 `createOfficeFollowThrough(...).actions(...)` in the authenticated host.
 Pin the company, location, period and request or flagged call server-side.
@@ -285,6 +293,12 @@ Check the drain request in a closed period. Switch to office-only scheduling
 and restore the old preset. Confirm the history still points to the same
 visit, no second save is attempted and earlier backup alerts stay visible.
 Rehearse a missed callback and [backup review](test/managed-office-review.test.js).
+Refresh the office list when a backup alert or deadline arrives, even if
+no record changed. Confirm the backup took responsibility. Preserve the
+miss after an office booking, with payment unknown. Obtain approval before
+changing the rule. Rehearse another service request at the same local time
+with a comparable staffed window and deadline. Exclude the rehearsal from
+customer results and check recurrence in a later comparable period.
 Before any real use repeat the applicable checks with separately authorized,
 independently observed provider evidence.
 

@@ -4,11 +4,15 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { bounded } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
 const { exact, records } = require('./carrier-evidence');
+const { OUTCOMES, URGENCIES, CUSTOMER_TYPES } =
+  require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/contracts');
 
 const receipts = new WeakMap();
 const flagged = new Set(['likely_spam', 'wrong_number', 'sales_pitch']);
 const inactiveBookings = new Set(['cancelled', 'missed']);
 const categories = new Set(['service_request', 'existing_job', 'uncertain', 'unsuitable', ...flagged]);
+const analysisFields = ['outcome', 'customerType', 'requestKind', 'urgency', 'configuredAnalysisComplete',
+  'sensitiveDataMinimized', 'officeFollowUpRequired', 'callbackNumberConfirmed', 'bookableOpportunity'];
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value >= 0;
 const scopeKeys = ['companyId', 'locationId', 'profile', 'environment'];
@@ -24,8 +28,7 @@ const list = rows => records(rows, 10000, 0);
 // Use the minimum canonical projection. A keyword, caller number or model tag
 // alone must never suppress a request. Retain ambiguous calls for a person.
 function classifyOfficeCall(call, nonService = null) {
-  if (!exact(call, ['outcome', 'customerType', 'requestKind', 'urgency', 'configuredAnalysisComplete',
-    'sensitiveDataMinimized', 'officeFollowUpRequired', 'callbackNumberConfirmed', 'bookableOpportunity'])
+  if (!exact(call, analysisFields)
     || call.configuredAnalysisComplete !== true || call.sensitiveDataMinimized !== false
     || call.urgency !== 'routine') return 'uncertain';
   const { outcome, customerType, requestKind, officeFollowUpRequired, callbackNumberConfirmed,
@@ -93,16 +96,46 @@ function intake(category, details, profile) {
     && (profile === 'launch_v1' || (transferResult === 'none' && saveStatus === 'none')));
 }
 
-function validateCalls(source, scope) {
+// The authenticated host chooses the input contract once, outside caller
+// data. Keep historical, already reviewed classifications on their own
+// path. Never accept a supplied category in place of canonical screening.
+function screenCall(row) {
+  fields(row, ['scope', 'periodId', 'callId', 'evidenceId', 'connectedAt', 'connectedMs',
+    'analysis', 'nonService', 'details']);
+  const { analysis: facts, nonService, details } = row;
+  check(nonService === null || flagged.has(nonService));
+  if (facts !== null) {
+    fields(facts, analysisFields);
+    check(OUTCOMES.has(facts.outcome) && CUSTOMER_TYPES.has(facts.customerType) && URGENCIES.has(facts.urgency)
+      && ['new_service_request', 'existing_job_follow_up', 'unknown'].includes(facts.requestKind)
+      && typeof facts.configuredAnalysisComplete === 'boolean' && typeof facts.sensitiveDataMinimized === 'boolean'
+      && [facts.officeFollowUpRequired, facts.callbackNumberConfirmed, facts.bookableOpportunity]
+        .every(value => value === null || typeof value === 'boolean'));
+  }
+  let category = classifyOfficeCall(facts, nonService);
+  // A non-service tag cannot erase the office's pending work. An ambiguous
+  // call needs a scoped review record with a backup and original deadline.
+  if (flagged.has(category) && details !== null) category = 'uncertain';
+  if (category === 'service_request' && details?.contactStatus === 'confirmed') {
+    check(facts.callbackNumberConfirmed === true);
+  }
+  return { ...row, category };
+}
+
+function validateCalls(source, scope, callSource) {
   const { startAt, endAt, periodId, observedAt } = source;
   check(time(startAt) && time(endAt) && startAt < endAt && id(periodId) && id(source.lineRef)
     && id(source.scheduleRef) && source.complete === true);
-  const calls = unique(source.calls, 'callId');
+  const screened = callSource === 'canonical';
+  const distinct = unique(source.calls, 'callId');
+  const calls = screened ? distinct.map(screenCall) : distinct;
   // The threshold connection itself may share the millisecond of the
   // automatic Stop. The final review checks the independently read reason.
   const atCountBoundary = scope.profile === 'free_test' && calls.length >= 25;
   for (const call of calls) {
-    fields(call, ['scope', 'periodId', 'callId', 'evidenceId', 'connectedAt', 'connectedMs', 'category', 'details']);
+    if (!screened) {
+      fields(call, ['scope', 'periodId', 'callId', 'evidenceId', 'connectedAt', 'connectedMs', 'category', 'details']);
+    }
     check(isDeepStrictEqual(call.scope, scope) && call.periodId === periodId && id(call.evidenceId)
       && time(call.connectedAt) && startAt <= call.connectedAt
       && (call.connectedAt < endAt || (atCountBoundary && call.connectedAt === endAt))
@@ -432,8 +465,9 @@ function attachTransfers(requests, calls, scope, rows, since, observedAt, source
  * A queue item is for human review, never authority for an outbound effect.
  */
 function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, readBookings, readTransfers,
-  now = Date.now, timeoutMs = 5000 } = {}) {
+  callSource = 'reviewed', now = Date.now, timeoutMs = 5000 } = {}) {
   fields(scope, scopeKeys);
+  check(['reviewed', 'canonical'].includes(callSource));
   check(scope.environment === 'development' && ['free_test', 'launch_v1'].includes(scope.profile)
     && id(scope.companyId) && id(scope.locationId) && typeof readOffice === 'function'
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
@@ -467,7 +501,7 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
       }
       async function readSource() {
         const row = await read(readOffice, ['complete', 'startAt', 'endAt', 'lineRef', 'scheduleRef', 'calls', 'changeIds']);
-        return structuredClone({ ...row, calls: validateCalls(row, pin), changeIds: [...new Set(list(row.changeIds))] });
+        return structuredClone({ ...row, calls: validateCalls(row, pin, callSource), changeIds: [...new Set(list(row.changeIds))] });
       }
       const source = await readSource();
       const { periodId, startAt, endAt, lineRef, scheduleRef } = source;
@@ -525,12 +559,17 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
     return (await inspect()).view;
   }
 
-  async function isCurrent(prior) {
+  // A managed deadline can pass without any source edit. Bound the fresh
+  // read by that first pending transition as well as the original grant.
+  async function isCurrent(prior, beforeMs = Infinity) {
     try {
+      if (beforeMs !== Infinity && !time(beforeMs)) return false;
       const at = now();
-      if (receipts.get(prior) !== isCurrent || !time(at) || at < prior.asOf || at >= prior.validUntil) return false;
+      if (receipts.get(prior) !== isCurrent || !time(at) || at < prior.asOf
+        || at >= prior.validUntil || at >= beforeMs) return false;
       const fresh = await snapshot();
-      return fresh.asOf >= at && fresh.asOf < prior.validUntil && fresh.version === prior.version;
+      return fresh.asOf >= at && fresh.asOf < prior.validUntil && fresh.asOf < beforeMs
+        && fresh.version === prior.version;
     } catch { return false; }
   }
 
@@ -558,4 +597,5 @@ function createOfficeFollowThrough({ scope, readOffice, readApprovedChanges, rea
 
 module.exports = { classifyOfficeCall, createOfficeFollowThrough, matchesPilotAssignment,
   isOfficeSnapshot: value => receipts.has(value),
-  isCurrentOfficeSnapshot: async value => receipts.has(value) && receipts.get(value)(value) };
+  isCurrentOfficeSnapshot: async (value, beforeMs = Infinity) =>
+    receipts.has(value) && receipts.get(value)(value, beforeMs) };
