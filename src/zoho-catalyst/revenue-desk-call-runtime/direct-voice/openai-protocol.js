@@ -109,7 +109,8 @@ function policyDigest({ policy, project, expiresAt, maxCallSeconds, link, releas
     && typeof link.credential === 'string' && HEX.test(link.credential) && release !== link.credential);
   const key = Buffer.from(link.credential, 'hex');
   try {
-    return createHmac('sha256', key).update('direct-voice/live-policy/2\0')
+    // Both hosts must understand incomplete delegation receipts before admission.
+    return createHmac('sha256', key).update('direct-voice/live-policy/3\0')
       .update(JSON.stringify([release, link.url, requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy),
         ...(policy.captureTranscript === true ? ['fictional_qa'] : []),
         ...(policy.handsetCheck === true ? ['handset_qa'] : [])]))

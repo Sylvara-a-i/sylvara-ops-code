@@ -220,15 +220,27 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     return worker;
   }
   async function tool(revision, terminal, changes = {}, name = 'submit_intake') {
-    const response = (type, input) => send('response.event', { delegation_id: 'd', event: { type, ...input } });
     const id = 'r_' + state.sequence;
+    const delegation = 'd_' + id;
+    const response = (type, input) => send('response.event', { delegation_id: delegation, event: { type, ...input } });
+    const from = state.commands.length;
+    assert.equal(await send('session.delegation.created', { delegation: {
+      type: 'delegation', id: delegation, target: 'responses', response_id: id,
+    } }), 'pending');
     assert.equal(await response('response.created', { response: { id } }), 'pending');
     const args = name === 'withdraw_consent' ? {} : { ...data, revision, terminal, ...changes };
     const result = await response('response.output_item.done', { item: { type: 'function_call', status: 'completed',
       call_id: 'c_' + id, name, arguments: JSON.stringify(args) } });
-    if (result === 'received') assert.equal(await response('response.completed', { response: { id, status: 'completed',
-      usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10,
-        input_tokens_details: state.inputTokenDetails } } }), 'completed');
+    if (result === 'received') {
+      const complete = responseId => response('response.completed', { response: { id: responseId, status: 'completed',
+        usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10, input_tokens_details: state.inputTokenDetails } } });
+      assert.equal(await complete(id), 'completed');
+      if (state.commands.slice(from).some(command => command.type === 'response.create')) {
+        const next = id + '_next';
+        assert.equal(await response('response.created', { response: { id: next } }), 'pending');
+        assert.equal(await complete(next), 'completed');
+      }
+    }
     return result;
   }
   async function corrected(host) {
