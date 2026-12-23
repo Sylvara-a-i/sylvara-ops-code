@@ -168,6 +168,94 @@ test('a corrected commercial source or cancellation cannot carry a previous choi
   }
 });
 
+test('a late service cancellation or location pause blocks the next write or confirmation for both origins', async t => {
+  const { locationFixture } = require('./helpers/launch-setup');
+  for (const origin of ['direct_paid', 'reviewed_free_test']) {
+    for (const phase of ['reserve', 'saveJob', 'confirm']) {
+      for (const revoked of ['service', 'location']) {
+        const location = locationFixture();
+        const site = await location.verify();
+        const f = setup(t, { ...site.appointments, coverage: site.coverage, origin });
+        const { adapter } = f.config, { readCall, readJob } = adapter;
+        let savedReads = 0, stopped = false;
+        function stop() {
+          stopped = true;
+          if (revoked === 'service') f.paid.service.status = 'cancelled';
+          else location.release.permission = 'withdrawn';
+        }
+        adapter.readCall = key => {
+          const rows = readCall(key);
+          if ((phase === 'reserve' && f.calls.insertClaim && !f.calls.reserve)
+            || (phase === 'saveJob' && f.calls.reserve && !f.calls.saveJob)) stop();
+          return rows;
+        };
+        adapter.readJob = key => {
+          const rows = readJob(key);
+          if (phase === 'confirm' && f.calls.saveJob && ++savedReads === 2) stop();
+          return rows;
+        };
+        const make = () => createLaunchAppointment({ ...f.config, setup: site });
+        const workflow = make();
+        const choice = f.selection(await workflow.offer(f.request));
+        const result = await workflow.select(choice);
+        assert.equal(stopped, true);
+        noPromise(result);
+        assert.equal(result.outcome, 'reconcile');
+        assert.equal(result.reason, revoked === 'service' ? 'activation_unverified' : 'location_unverified');
+        assert.equal(result.appointmentId, null);
+        const visit = f.visit(), job = f.job();
+        assert.equal(!!visit, phase !== 'reserve');
+        if (phase === 'confirm') assert.equal(job.data.booking.appointmentId, visit.data.appointmentId);
+        else assert.equal(job.data.booking, null);
+        noPromise(await make().select(choice));
+        noPromise(await make().reconcile(f.request));
+        assert.deepEqual(f.visit(), visit);
+        assert.deepEqual(f.job(), job);
+        assert.deepEqual(f.calls, { insertClaim: 1, reserve: phase === 'reserve' ? 0 : 1,
+          saveJob: phase === 'confirm' ? 1 : 0 });
+      }
+    }
+  }
+});
+
+test('office edits and caller hang-ups during final permission checks prevent confirmation', async t => {
+  const { locationFixture } = require('./helpers/launch-setup');
+  for (const change of ['cancel_visit', 'end_call']) {
+    const location = locationFixture();
+    const { readRelease } = location.readers;
+    let f, changed = false, savedReads = 0;
+    location.readers.readRelease = (...args) => {
+      if (change === 'cancel_visit' && f?.calls.saveJob && !changed) {
+        f.editAppointment({ status: 'cancelled' });
+        changed = true;
+      }
+      return readRelease(...args);
+    };
+    const site = await location.verify();
+    f = setup(t, { ...site.appointments, coverage: site.coverage });
+    const { adapter } = f.config, { readJob, readPaid } = adapter;
+    adapter.readJob = key => {
+      if (f.calls.saveJob) savedReads++;
+      return readJob(key);
+    };
+    adapter.readPaid = key => {
+      if (change === 'end_call' && savedReads === 2 && !changed) {
+        f.endCall();
+        changed = true;
+      }
+      return readPaid(key);
+    };
+    const result = await select(f, createLaunchAppointment({ ...f.config, setup: site }));
+    assert.equal(changed, true);
+    noPromise(result);
+    assert.equal(result.outcome, 'reconcile');
+    assert.equal(result.reason, change === 'end_call' ? 'call_unverified' : 'appointment_unverified');
+    assert.equal(f.visit().data.status, change === 'end_call' ? 'scheduled' : 'cancelled');
+    assert.equal(f.job().data.booking.appointmentId, f.visit().data.appointmentId);
+    assert.deepEqual(f.calls, once);
+  }
+});
+
 test('private owner references stay with the paid reader and uninstalled claims cannot become office receipts', async t => {
   const { locationFixture } = require('./helpers/launch-setup');
   const site = locationFixture();
@@ -567,6 +655,43 @@ test('a correction on another connection fences each actual write, including a l
     assert.equal(a.config.adapter.readClaim({ operationKey: result.operationKey }).length, stage === 'insertClaim' ? 0 : 1);
     noPromise(await createPairingExercise(b.config).reconcile(b.request));
     assert.deepEqual(b.calls, none);
+  }
+});
+
+test('the receiver refuses each write when another worker withdraws paid access during dispatch', async t => {
+  for (const origin of ['direct_paid', 'reviewed_free_test']) {
+    for (const stage of ['insertClaim', 'reserve', 'saveJob']) {
+      const open = database(t);
+      const worker = open({ origin }), office = open({ origin });
+      const write = worker.config.adapter[stage];
+      let rejected = false;
+      worker.config.adapter[stage] = command => {
+        assert.match(command.expectedServiceRef, /^[0-9a-f]{64}$/);
+        office.paid.service.status = 'cancelled';
+        office.publishService();
+        const persisted = write(command);
+        rejected = persisted === false;
+        return persisted;
+      };
+      const flow = createPairingExercise(worker.config);
+      const choice = worker.selection(await flow.offer(worker.request));
+      const result = await flow.select(choice);
+      assert.equal(rejected, true);
+      noPromise(result);
+      assert.equal(result.appointmentId, null);
+      const original = worker.visit();
+      assert.equal(!!original, stage === 'saveJob');
+      assert.equal(worker.job().data.booking, null);
+      assert.equal(worker.config.adapter.readClaim({ operationKey: result.operationKey }).length,
+        stage === 'insertClaim' ? 0 : 1);
+      const restarted = open({ origin });
+      const replay = createPairingExercise(restarted.config);
+      noPromise(await replay.select(choice));
+      noPromise(await replay.reconcile(restarted.request));
+      assert.deepEqual(restarted.calls, none);
+      assert.deepEqual(restarted.visit(), original);
+      assert.equal(restarted.job().data.booking, null);
+    }
   }
 });
 
