@@ -9,13 +9,20 @@ function check(ok) {
   invariant(ok, 'PILOT_CONNECTION_HELD', 'Connection evidence requires reconciliation.', { httpStatus: 409 });
 }
 
+function instant(value) {
+  if (typeof value !== 'string') return NaN;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : NaN;
+}
+
 /**
  * A connection is a separate observation from both admission and hangup.
  * The provider adapter authenticates the source and checks the original
  * admission. This ledger only joins opaque identifiers. It never opens a
  * media path or increments the settled count.
  */
-function createPilotConnections({ scope, store, table, kind, admissionKind, limit, now, keyFor, seal, receipt, immutable, find }) {
+function createPilotConnections({ scope, store, table, kind, admissionKind, limit, now, keyFor, seal, receipt,
+  immutable, find, findTerminal }) {
   const key = callKey => keyFor('connection', callKey);
 
   function projection(entry, proof, source) {
@@ -52,8 +59,9 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     return recordedAt;
   }
 
-  async function settled(entry, proof, terminal, terminalReceipt) {
+  async function settled(entry, proof, terminal, terminalReceipt, known) {
     const row = await find(key(entry.callKey));
+    if (known) check(isDeepStrictEqual(row, known.find(item => item.CALL_KEY === entry.callKey)));
     check(matches(row, entry, proof, terminal) <= Date.parse(terminalReceipt?.RECEIVED_AT));
     return structuredClone(row);
   }
@@ -67,13 +75,20 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
 
   // A disconnected terminal and a real connection compete for the same
   // physical key. Replays compare the first observer's decision and time.
-  async function record(entry, proof, source, known = []) {
+  async function record(entry, proof, source, known, fresh) {
     if (source.conversationRef !== null) check(!known.some(row =>
       row.CALL_KEY !== entry.callKey && decode(row).conversationRef === source.conversationRef));
     const id = key(entry.callKey);
+    const prior = known.find(row => row.CALL_KEY === entry.callKey);
     let row = await find(id);
-    if (!row) {
+    // A missing or replaced winner cannot reset the original cutoff time.
+    if (prior) check(isDeepStrictEqual(prior, row));
+    if (row === null) {
+      // The marker must precede any terminal receipt, including a disconnect
+      // that never appeared in the deployment's counted call keys.
+      check(await findTerminal(entry) === null);
       const recordedAt = now();
+      if (source.connectedAt !== null && !fresh(recordedAt)) return null;
       const value = { ...projection(entry, proof, source), recordedAt };
       const candidate = receipt(entry, 'connection', id, value, new Date(recordedAt).toISOString());
       try { await store.insertUnique(table, 'EVENT_KEY', candidate, ['PAYLOAD_FINGERPRINT', 'EVENT_DATA_JSON']); }
@@ -81,6 +96,57 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
       row = await find(id);
     }
     return matches(row, entry, proof, source);
+  }
+
+  // The adapter authenticates the independent media observation. It receives
+  // neither a proposed connection time nor the seal it has to corroborate.
+  // A null result withholds confirmation before any insert.
+  async function confirm(entry, { approvedDeployment, original, observeConnection, readHold, maxAgeMs }) {
+    const { admission, admissionDigest } = entry;
+    if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0) return null;
+    const before = await approvedDeployment(admission);
+    const { actualStartAt, expiresAt } = before;
+    const proof = await original(entry, before);
+    const observing = now();
+    const facts = await observeConnection();
+    const received = now();
+    const { connectedAt, observedAt, conversationRef } = facts;
+    if (!([scope, admissionDigest, admission.admissionRef, admission.sessionRef, admission.legRef,
+      proof.admissionSeal, conversationRef].every(hash)
+      && admission.scope === scope && facts.scope === scope && facts.admissionRef === admission.admissionRef
+      && facts.status === 'connected' && facts.admissionDigest === admissionDigest
+      && facts.admissionSeal === proof.admissionSeal && facts.sessionRef === admission.sessionRef
+      && facts.legRef === admission.legRef && Number.isSafeInteger(proof.committedAt)
+      && [observing, observedAt, received, connectedAt].every(Number.isSafeInteger)
+      && observing <= observedAt && observedAt <= received && received - observing <= maxAgeMs
+      && proof.committedAt >= instant(actualStartAt) && connectedAt >= proof.committedAt
+      && connectedAt <= observedAt && connectedAt < instant(expiresAt))) return null;
+
+    // The deployment, original admission and Stop can change during the read.
+    // Operator Stop wins a tie. A connection already at the automatic limit
+    // still contributes to the actual witnessed total.
+    const current = await approvedDeployment(admission);
+    const known = await read(current);
+    const hold = await readHold();
+    if (!(current.coverageMode === 'AfterHoursOnly' && before.deploymentId === current.deploymentId
+      && current.actualStartAt === actualStartAt && current.expiresAt === expiresAt
+      && before.activation && isDeepStrictEqual(before.activation, current.activation)
+      && before.row.ROWID === current.row.ROWID && (await original(entry, current)).admissionSeal === proof.admissionSeal
+      && (hold === null || connectedAt < instant(hold?.RECEIVED_AT))
+      && (known.reachedAt === null || connectedAt <= known.reachedAt)
+      && (!current.stoppedAt || connectedAt <= instant(current.stoppedAt)))) return null;
+    const started = now();
+    // The last physical reads may consume the remaining observation window.
+    // Recheck only a new insert, never move an existing owner's timestamp.
+    const fresh = at => Number.isSafeInteger(at) && at >= started && at - observedAt <= maxAgeMs;
+    if (started < received || !fresh(started)) return null;
+    if (await record(entry, proof, { connectedAt, conversationRef }, known.rows, fresh) === null) return null;
+    return { started, current, hold, connectedAt };
+  }
+
+  async function disconnect(entry, proof, terminal, known) {
+    check(terminal.connectedAt === null && terminal.conversationRef === null && Array.isArray(known));
+    return record(entry, proof, { connectedAt: null, conversationRef: null }, known);
   }
 
   // Read the complete, bounded partition. A stale seal, missing owner,
@@ -149,7 +215,7 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     return { rows, connected: times.length, reachedAt, lateStart: reachedAt !== null && latestStart > reachedAt };
   }
 
-  return Object.freeze({ record, read, matches, settled, witnessed });
+  return Object.freeze({ confirm, disconnect, read, matches, settled, witnessed });
 }
 
 module.exports = { createPilotConnections };

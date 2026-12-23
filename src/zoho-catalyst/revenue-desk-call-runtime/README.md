@@ -260,14 +260,17 @@ admission, voicemail, elapsed time or terminal receipt.
 
 The private Development harness exercises the shared
 [`pilot-connections`](functions/revenue_desk_call_gateway/lib/pilot-connections.js)
-ledger with the retained carrier adapter. It does not qualify a direct
-voice provider. No entry point, route or scheduler is enabled here.
+ledger with the retained carrier adapter. Synthetic Twilio observations
+exercise the same ledger with a separate scope. They do not authenticate
+an actual parent, child or Live session. No route or scheduler is enabled.
 
 1. Bind the original admission reader and an independent signed
    `readConnection` in place of `readTerminal`. Call `recordConnection()`
    only for that admitted session, after the real connection is observed.
    Verify the session, leg, original admission seal, conversation, observed
-   time and unique persisted receipt by independent readback.
+   time and unique persisted receipt by independent readback. Delay the
+   final owner lookup beyond the observation window. Verify the stale
+   result creates no marker and does not move the cutoff.
 2. At 24 connections, race two already admitted calls, delay the first
    insert and lose a reply. Check the earliest recorded threshold against
    the 168-hour expiry. Hold admission on missing or contradictory evidence.
@@ -276,7 +279,9 @@ voice provider. No entry point, route or scheduler is enabled here.
    connection evidence and no report output. Never reopen the test.
 3. Confirm the terminal worker reconciles each existing connection once
    and cannot backfill a positive connection. Verify an unconnected
-   disconnect contributes zero. Report the actual overshoot separately.
+   disconnect contributes zero. Simulate a missing or replaced marker
+   after settlement. Both connected and disconnected replays must hold
+   without creating a replacement. Report the actual overshoot separately.
    Re-read the original carrier handling before clearing restoration.
 4. For the private archive, verify each cutoff against the complete
    admission and connection rows from that inventory pass. Count early
