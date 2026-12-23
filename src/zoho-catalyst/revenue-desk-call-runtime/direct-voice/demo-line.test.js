@@ -3,12 +3,14 @@
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const test = require('node:test');
-const { createDemoLine, createVisitControl, isVisitOwner } = require('./index');
+const { createDemoLine, createVisitAnalytics, createVisitControl, createVisitDelivery, isVisitOwner } = require('./index');
 const { createOperatorClient } = require('./operator-link');
 const { createLiveLine, verifyLiveStart } = require('./live-host');
 const { fixture, pendingAssignment, sharedJournal, NOW, disputed, finalNumber } = require('./test-fixture');
 const { hash } = require('../sales-demo/visit-journal');
 const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
+const { launchOperationKey } = require('../launch-catch-handoff');
+const { directVisit } = require('./visit');
 const { signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
 
@@ -19,11 +21,11 @@ function stopRow(f, rowId, at) {
   return row;
 }
 
-function consecutive(withOperator = false) {
+function consecutive(withOperator = false, mode = 'alias') {
   const material = signingMaterial();
   const mounted = {};
   const entries = new Map();
-  const a = fixture('a', undefined, { material, prepared: false });
+  const a = fixture('a', undefined, { material, prepared: false, mode });
   const rows = [a.start];
   const close = stopRow(a, 3, NOW + 32005);
   function entry(f) {
@@ -127,6 +129,11 @@ async function demonstration(worker, live, late, callerFirst = false, correction
   if (!callerFirst) await bridgeResult(worker, true);
   await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
   assert.equal(await authority().settle(), 'stored');
+  if (f.delivery.mode === 'qualification') {
+    assert.equal(f.count('request'), 1);
+    assert.equal(state.messages.length, 0);
+    return;
+  }
   assert.equal(await f.dispatch(), 'accepted');
   assert.equal(state.requests.length, 1);
   assert.equal(state.messages.length, 1);
@@ -138,6 +145,142 @@ function bridgeResult({ f, carrier }, bridged) {
   const sip = JSON.parse(f.incoming().rawBody).data.sip_headers.find(h => h.name === 'Call-ID').value;
   return carrier('exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: String(bridged) });
 }
+
+// Detect reads of either copy, even when the public result is correctly withheld.
+async function watchRequest({ f, pending: { journal, permit } }) {
+  const { callKey } = await journal.read('visit', permit);
+  const { callOperation } = createEffectRows(f.options.keySecret);
+  const final = callOperation(f.scope.projectId, 'progress/direct_event',
+    'call_' + journal.seal('journal', 'final', callKey));
+  assert.ok(f.db.rows.has(final));
+  const reads = { intake: 0, request: 0 };
+  f.db.state.onRead = key => {
+    if (key === final) reads.intake++;
+    if (f.db.rows.get(key)?.KIND === 'request') reads.request++;
+  };
+  return reads;
+}
+
+test('qualification record reads require a current approval before loading either copy', async () => {
+  const { first, link, live, signal } = consecutive(false, 'qualification');
+  assert.equal(await link(first), 'prepared');
+  await demonstration(first, live);
+  const { f } = first;
+  const { mailFrom, qaMailbox, ...delivery } = f.delivery;
+  const options = { ...delivery, effects: f.db.alias(false) };
+  const analytics = createVisitAnalytics(options, { offline: true });
+  const display = createVisitDelivery(options, { offline: true });
+  const initial = await display.readResult(f.scope, f.link, signal());
+  assert.ok(initial?.request);
+  const allowed = await watchRequest(first);
+  await analytics.readAnalytics();
+  assert.ok(allowed.intake > 0 && allowed.request > 0);
+  f.state.approval = false;
+  const denied = await watchRequest(first);
+  assert.equal(await analytics.readAnalytics(), null);
+  assert.equal(await display.readResult.recheck(signal(), initial), false);
+  assert.deepEqual(denied, { intake: 0, request: 0 });
+});
+
+test('revocation during the qualification record claim stops the second intake read', async () => {
+  const f = fixture('a', undefined, { mode: 'qualification' });
+  await f.corrected();
+  await f.close();
+  await f.hangup();
+  const pending = pendingAssignment(f);
+  const { plan: { route } } = directVisit(f.options);
+  const { keySecret } = f.options;
+  const operation = launchOperationKey(keySecret, route.binding, route.journeyId);
+  const claim = createEffectRows(keySecret).callOperation(f.scope.projectId, 'progress/direct_event',
+    'call_' + pending.journal.seal('journal', 'request', operation));
+  const reads = await watchRequest({ f, pending });
+  const observe = f.db.state.onRead;
+  f.db.state.onRead = key => {
+    if (key === claim && f.db.rows.has(key)) f.state.approval = false;
+    if (!f.state.approval) observe(key);
+  };
+  assert.equal(await f.voice().settle(), 'held');
+  assert.equal(f.state.approval, false);
+  assert.deepEqual(reads, { intake: 0, request: 0 });
+  assert.equal(f.count('request'), 0);
+  assert.ok(f.db.rows.has(claim));
+});
+
+test('a clock correction cannot defeat a qualification record Stop or cause another disconnect', async () => {
+  const f = fixture('a', undefined, { mode: 'qualification' });
+  const live = await f.corrected();
+  f.state.at = NOW + 21000;
+  assert.equal(await live.stop(), 'restoration_pending');
+  assert.equal(f.state.end.length, 1);
+  assert.equal(await f.voice().stop(), 'restoration_pending');
+  assert.equal(f.state.end.length, 1);
+  assert.equal(f.count('request'), 0);
+});
+
+test('a signed veto blocks retirement before reading the original request or final intake', async () => {
+  const { first, live, link, stop, replace } = consecutive(false, 'qualification');
+  assert.equal(await link(first), 'prepared');
+  await demonstration(first, live, null, true);
+  await bridgeResult(first, false);
+  assert.equal(await stop(first), 'restoration_pending');
+  const reads = await watchRequest(first);
+  assert.equal(await replace(), 'held');
+  assert.deepEqual(reads, { intake: 0, request: 0 });
+});
+
+test('a cold successor cannot extend the original phone-only record window', async () => {
+  for (const phase of ['before', 'boundary', 'during']) {
+    const { first, link, live, makeNext, replace, rows, open } = consecutive(true, 'qualification');
+    assert.equal(await link(first), 'prepared');
+    await demonstration(first, live);
+    const previous = first.f.start.REVISION_KEY;
+    const deadline = first.f.options.source.route.opensAt + 30 * 86400000;
+    const next = makeNext(deadline - NOW - (phase === 'boundary' ? 0 : 1), { previous });
+    rows.push(next.f.start);
+    const reads = await watchRequest(first);
+    const before = first.f.db.state.attempts.length;
+    if (phase === 'during') {
+      const observe = first.f.db.state.onRead;
+      first.f.db.state.onRead = key => {
+        observe(key);
+        if (reads.intake) first.state.at = next.state.at = deadline;
+      };
+    }
+    const host = open();
+    const status = await replace(next, host);
+    if (phase === 'before') {
+      assert.equal(status, 'selected');
+      assert.ok(reads.intake > 0 && reads.request > 0);
+    } else {
+      assert.equal(status, 'held');
+      if (phase === 'boundary') {
+        // The original worker can lag an independently observed deadline.
+        // A later reader with an earlier clock cannot reopen that worker.
+        const earlier = makeNext(deadline - NOW - 1, { previous });
+        rows[rows.length - 1] = earlier.f.start;
+        assert.equal(await replace(earlier, host), 'held');
+      }
+      assert.deepEqual(reads, { intake: phase === 'during' ? 1 : 0, request: 0 });
+      assert.equal(first.f.db.state.attempts.length, before);
+    }
+    assert.equal(first.f.count('request'), 1);
+  }
+});
+
+test('an expired qualification record cannot be reopened, but a cold operator can still veto it', async () => {
+  const { first, link, live, open, remote, signal } = consecutive(true, 'qualification');
+  assert.equal(await link(first), 'prepared');
+  await demonstration(first, live);
+  const reads = await watchRequest(first);
+  first.state.at = first.f.options.source.route.opensAt + 30 * 86400000;
+  const cold = open();
+  const operator = remote(first, request => cold.operatorHandle(request));
+  const { journal, permit } = first.pending;
+  assert.equal(await operator.stop(first.entry.assignment.selector, signal()), 'restoration_pending');
+  assert.equal(await journal.read('revoked', permit), true);
+  assert.deepEqual(reads, { intake: 0, request: 0 });
+  assert.equal(first.f.count('request'), 1);
+});
 
 test('a signed bridge denial vetoes reuse even after a completed caller-first request and operator Stop', async () => {
   for (const denial of ['none', 'before', 'after']) {

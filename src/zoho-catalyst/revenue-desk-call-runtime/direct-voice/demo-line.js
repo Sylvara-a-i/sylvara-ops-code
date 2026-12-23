@@ -90,11 +90,11 @@ async function confirmMount(entry, external) {
 
 // Stop can close the tablet before the phone. Only a completed, independently
 // reconciled call can be retired here. Keep interrupted visits on manual hold.
-async function closed(previous, opensAt, signal) {
+async function closed(previous, opensAt, signal, requireCurrent) {
   const { guard, journal, visit, intake } = previous.scope;
   if (previous.operatorHandle) await verifyChannel(previous);
   check(await journal.read('revoked', guard.permit) === true || opensAt >= visit.plan.route.expiresAt);
-  await intake.confirmClosed(opensAt, signal);
+  await intake.confirmClosed(opensAt, signal, requireCurrent);
 }
 
 function compatible(previous, next) {
@@ -219,14 +219,19 @@ function createDemoLine(options, bind) {
       const prior = previous.operatorHandle ? { selection: previous.scope.visit.selection,
         plan: previous.scope.visit.plan, keySecret: previous.keySecret } : undefined;
       const accepted = await within(async signal => {
+        // Check the new worker's clock against the old record window before
+        // either reader can inspect its predecessor, including a cold Link.
+        const requireCurrent = () => previous.scope.journal.requireRecords(guard.current(signal));
         const fresh = async () => {
           await guard.authority(signal);
+          requireCurrent();
           const [start] = await Promise.all([
-            selectedStart(next.reader, selection, now, timeoutMs, () => guard.current(signal), false, prior),
-            closed(previous, plan.route.opensAt, signal),
+            selectedStart(next.reader, selection, now, timeoutMs, requireCurrent, false, prior),
+            closed(previous, plan.route.opensAt, signal, requireCurrent),
           ]);
           linkFor(start, plan, next.keySecret);
           await guard.authority(signal);
+          requireCurrent();
           check(current === previous);
         };
         await fresh();
