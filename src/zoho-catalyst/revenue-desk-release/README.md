@@ -41,6 +41,32 @@ Use the [current acceptance criteria](../../../docs/product/free-revenue-leak-te
 before evaluating either workflow. An isolated pairing exercise cannot
 establish an installed service.
 
+**Test schedule.** Use [the proposed schedule](lib/pilot-plan.js) for a
+new `assisted_callback_test_v2` review only. Resolve destination aliases
+and the two office roles in the authenticated host. Preserve the original
+signed after-hours case, paid settings and historical receipts. Neither
+a tablet selection nor a legacy Form 2 receipt grants this scope.
+
+1. Obtain independent evidence for the exact signed revision, original
+   line, tested schedule, restored prestate and separate activation.
+   Verify office delivery and each direct exit during staging. Recheck
+   access, stop, capacity and schedule against the actual offered call
+   with [decidePilotCoverage](lib/pilot-coverage.js). An eligible offer
+   still requires a durable admission claim.
+2. [Review the handoff](lib/pilot-follow-up.js) against that admission.
+   Use the corrected request readback before confirming a save. Keep
+   one office task and an optional private alert after the confirmed
+   save. A linked repeat gets no second alert.
+3. For an alternative, read the complete attempt history for this event.
+   Offer the direct human line or direct mailbox once. With both selected,
+   only a verified unanswered human attempt can lead to a voicemail offer.
+   Never retry an uncertain outcome or return to a forwarding number.
+   The host must obtain permission, claim each effect once and reconcile
+   before acting. These checks cannot dial, deliver or authorize a call.
+
+Keep new schedules off until their signed intake, carrier, admission and
+reporting adapters are installed and verified independently.
+
 **Assisted test.** Build the [office list](lib/office-follow-through.js)
 from the complete authenticated call and change histories. Keep contact
 details in their approved source. Group calls by confirmed issue and

@@ -5,9 +5,9 @@ It grants no authority to launch, change a provider or spend money.
 
 ## Internal phone qualification
 
-Keep the practice app available and all live routes off. Use revision 3 of
+Keep the practice app available and all live routes off. Use revision 4 of
 the [release criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance).
-Preserve revision 2 receipts with their original scope. Older Telnyx and
+Preserve earlier receipts with their original scope. Older Telnyx and
 Retell instructions apply only to their original evidence. The preliminary
 phone-only check must have no sender. Check one corrected request and zero
 send effects. Step 4's Mail evidence and step 5's device repetitions remain
@@ -42,7 +42,16 @@ necessary for full acceptance. Never expose the operator route for self-service.
 
 ## Initial assisted release
 
-Keep the trial after hours and callback-only. An accepted repeat or spam
+Keep the original after-hours trial unchanged. Every new trial remains
+callback-only. Use the iPad to discuss the [five schedules](../../../docs/product/free-revenue-leak-test-release-contract.md#assisted-test-schedules)
+and choose one with the owner. Confirm hours, time zone, exceptions and
+who should answer first. For overflow, check the office pickup, elapsed
+ring time and voicemail timing. For combined coverage verify both paths.
+Confirm the backup and where an unserved caller can go without a loop.
+Keep the proposal separate from Form 1, signed scope and activation.
+Stop if any reader, form, route or report cannot support the exact choice.
+
+An accepted repeat or spam
 call consumes one connection. An event replay consumes none. Link the same
 issue to one request after verification, preserve corrections and show the
 owner, backup, due time and next step. Keep unknown outcomes visible in the

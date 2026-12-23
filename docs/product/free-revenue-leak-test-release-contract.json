@@ -5,9 +5,9 @@
   "environments": ["development", "dark_production"],
   "customer_facing_name": "Free Revenue Leak Test",
   "release_acceptance": {
-    "revision": 3,
+    "revision": 4,
     "receipts": {
-      "previous_revision": 2,
+      "previous_revision": 3,
       "previous_scope": "historical_only",
       "allow_automatic_promotion": false
     },
@@ -64,7 +64,15 @@
       "purpose": "free_test",
       "entry": "assisted Form 1",
       "initial_coverage": "AfterHoursOnly",
-      "authorized_coverage": ["AfterHoursOnly"],
+      "authorized_coverage": ["AfterHoursOnly", "NoAnswerOverflowOnly", "AfterHoursAndOverflow", "AlwaysOn", "CustomHours"],
+      "schedule_selection": {
+        "plans_per_test": 1,
+        "selection_activates_route": false,
+        "earlier_approvals_authorize_new_modes": false,
+        "combined_requires_both_paths": true,
+        "unanswered_requires_staff_ring_proof": true,
+        "first_answer_proves_missed_call": false
+      },
       "booking_allowed": false,
       "additional_coverage_requires_provider_timing_and_restoration": true,
       "required": [
@@ -72,7 +80,10 @@
         "same_journey_native_signature_and_consumed_otp",
         "one_verified_setup_update_and_v3_authority",
         "inactive_staging_and_separate_activation_approval",
+        "signed_schedule_and_independent_line_specific_checks",
         "originating_route_and_confirmed_private_capture",
+        "separate_office_owner_and_verified_nonreturning_fallback",
+        "separate_observed_route_and_unique_request_attribution",
         "admission_cutoff_and_late_settlement",
         "distinct_connected_calls_including_repeats_and_spam",
         "repeat_issue_link_and_accountable_callback_list",

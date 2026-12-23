@@ -3,6 +3,18 @@
 [Current acceptance criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
 · [Earlier release checklist](#december-22-2026--release-checklist)
 
+## December 23, 2026 — acceptance revision 4
+
+**All releases remain on hold.** The assisted callback test now requires
+[separate verification for each schedule](../product/free-revenue-leak-test-release-contract.md#assisted-test-schedules).
+Use the original after-hours case for the first line check. Never widen
+its approval or reinterpret a historical receipt. For another shop,
+choose the schedule that matches its gap. Confirm the office owner and
+a tested fallback before activation. Distinguish first answers from
+verified overflow and keep existing jobs, repeats and suspected spam
+separate from new work. Preserve the private demo and paid appointment
+requirements. This change grants no provider access or traffic.
+
 ## December 23, 2026 — acceptance revision 3
 
 **All three releases remain on hold.** The source milestones below extend the

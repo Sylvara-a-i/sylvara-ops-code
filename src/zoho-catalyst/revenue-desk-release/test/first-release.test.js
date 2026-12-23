@@ -38,7 +38,7 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates['v0.4'].isolated_profile, 'sales_demo_v04');
   assert.equal(gates['v0.4'].requires_deal_or_subscription, false);
   const candidate = gates['v0.4'].native_candidate;
-  assert.equal(gates.revision, 3);
+  assert.equal(gates.revision, 4);
   for (const profile of [require('../release-contract.json'), require('../setup-journey-release-contract.json'),
     require('../free-test-journey-core-v1-release-contract.json')]) {
     // Each generated manifest must bind the authoritative product revision.
@@ -77,7 +77,7 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
 test('only paid Launch requires one independently verified calendar and CRM pairing', () => {
   const launch = gates['v1.0'];
   assert.deepEqual(gates.receipts, {
-    previous_revision: 2, previous_scope: 'historical_only', allow_automatic_promotion: false,
+    previous_revision: 3, previous_scope: 'historical_only', allow_automatic_promotion: false,
   });
   assert.deepEqual(launch.capabilities, [
     'coverage', 'spam_review', 'calendar_booking', 'crm_integration',
@@ -130,7 +130,17 @@ test('callback trials and private demonstrations have no appointment authority',
   const pilot = gates['v0.5'];
   assert.equal(gates['v0.4'].booking_allowed, false);
   assert.equal(pilot.booking_allowed, false);
-  assert.deepEqual(pilot.authorized_coverage, ['AfterHoursOnly']);
+  assert.deepEqual(pilot.authorized_coverage, [
+    'AfterHoursOnly', 'NoAnswerOverflowOnly', 'AfterHoursAndOverflow', 'AlwaysOn', 'CustomHours',
+  ]);
+  assert.deepEqual(pilot.schedule_selection, {
+    plans_per_test: 1, selection_activates_route: false, earlier_approvals_authorize_new_modes: false,
+    combined_requires_both_paths: true, unanswered_requires_staff_ring_proof: true,
+    first_answer_proves_missed_call: false,
+  });
+  for (const required of ['signed_schedule_and_independent_line_specific_checks',
+    'separate_office_owner_and_verified_nonreturning_fallback',
+    'separate_observed_route_and_unique_request_attribution']) assert.ok(pilot.required.includes(required));
   assert.equal(pilot.initial_coverage, pilot.authorized_coverage[0]);
   assert.equal(pilot.additional_coverage_requires_provider_timing_and_restoration, true);
   assert.ok(pilot.required.includes('distinct_connected_calls_including_repeats_and_spam'));

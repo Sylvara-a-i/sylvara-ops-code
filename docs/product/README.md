@@ -17,7 +17,10 @@ This document retains the plumbing-first product direction and the public commer
 
 Use the [first release criteria](free-revenue-leak-test-release-contract.md#first-release-acceptance)
 for implementation. Prioritize the single-location assisted test and Launch.
-The assisted test remains callback-only.
+The assisted test remains callback-only. Choose the schedule that covers
+the shop's actual gap. Qualify after hours first, then verify each additional
+schedule independently. Keep the office in charge of follow-up. A handled
+call alone cannot establish a missed job.
 Paid Launch requires the [verified appointment and office workflow](free-revenue-leak-test-release-contract.md#paid-workflow).
 The implementation requirement alone grants no access and supplies no evidence
 of availability for an individual company.
@@ -40,7 +43,7 @@ The strategic center is:
 
 > Capture existing demand → qualify it → take the approved action → recover what falls through → show the contractor what became revenue → continuously improve the process.
 
-The initial acquisition product remains narrow: a **7-Day / 25-Call Revenue Leak Test** on an approved after-hours and/or no-answer/overflow route. The paid product is not narrow in the same way. Every paid plan may handle the customer's entire eligible inbound call stream, including optional 24/7 AI-first coverage. The plan tier determines how much of the revenue process Sylvara manages, not how much call volume the customer is permitted to route.
+Use the **7-Day / 25-Call Revenue Leak Test** to compare the current process with one verified schedule on one line. The choices are after hours, daytime overflow, both, all hours or custom hours. Count connected calls separately from new requests and office-confirmed outcomes. The plan tier determines how much of the revenue process Sylvara manages.
 
 ## Product Operating Principles
 
