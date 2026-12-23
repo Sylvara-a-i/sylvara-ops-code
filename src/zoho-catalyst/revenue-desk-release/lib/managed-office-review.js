@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: same } = require('node:util');
 const { exact } = require('./carrier-evidence');
-const { currentSetupExpiry, isVerifiedSetup, setupApproval } = require('./launch-setup');
+const { currentSetupExpiry, installedPairingId, isVerifiedSetup, setupApproval } = require('./launch-setup');
 const { localWindow } = require('./coverage-rules');
 const { isBackupClaim, isCurrentOfficeSnapshot, isOfficeSnapshot } = require('./office-follow-through');
 const { summarizeOffice } = require('./pilot-results-review');
@@ -305,4 +305,44 @@ async function isCurrentMonthlyPerformance(report) {
   } catch { return false; }
 }
 
-module.exports = { reviewOfficeShift, reviewBackupChange, reviewMonthlyPerformance, isCurrentMonthlyPerformance };
+// Private join for an already checked, closed usage batch. A report can
+// describe another agreed window. Only identical windows can be compared.
+// Use the whole carrier interval for this office projection. Never use
+// office duration, rounded carrier time or a request count as AI usage.
+async function compareMonthlyCalls(report, closed) {
+  const evidence = reports.get(report);
+  check(evidence);
+  const { plan, office, beforeMs } = evidence;
+  const { scope, startAt, endAt } = office;
+  const { service, voice } = closed.snapshot;
+  const owner = service.scope;
+  check(scope.companyId === owner.clientId && scope.locationId === owner.locationKey
+    && scope.environment === owner.environment && plan.coverage.binding.configurationVersion === owner.configurationVersion
+    && plan.activationReference === service.activationReference && closed.scenario.period.startMs === startAt
+    && closed.scenario.period.endMs === endAt && voice.complete === true);
+  const members = new Map(office.calls.map(call => [call.callId, call]));
+  const sessions = new Map();
+  let connectedAiMs = 0;
+  for (const session of voice.sessions) {
+    const { callKey, carrierConnectedAtMs, carrierEndedAtMs, connectedAtMs, closedAtMs, handoffAtMs } = session;
+    if (sessions.has(callKey)) {
+      check(same(sessions.get(callKey), session));
+      continue;
+    }
+    const call = members.get(callKey);
+    // The ledger can settle an in-period AI interval while the carrier
+    // leg continues. Keep that month intact and reconcile the overlap.
+    check(carrierConnectedAtMs >= startAt && carrierEndedAtMs <= endAt
+      && call && members.delete(callKey) && call.connectedAt === carrierConnectedAtMs
+      && call.connectedMs === carrierEndedAtMs - carrierConnectedAtMs);
+    sessions.set(callKey, session);
+    connectedAiMs += Math.min(closedAtMs, handoffAtMs ?? closedAtMs) - connectedAtMs;
+  }
+  check(!members.size && sessions.size === report.summary.connectedCalls && Number.isSafeInteger(connectedAiMs));
+  const until = await currentReport(plan, office, beforeMs);
+  return { setup: { lineRef: office.lineRef, pairRef: installedPairingId(plan) },
+    connectedCalls: sessions.size, connectedAiMs, until: Math.min(until, office.validUntil) };
+}
+
+module.exports = { reviewOfficeShift, reviewBackupChange, reviewMonthlyPerformance, isCurrentMonthlyPerformance,
+  compareMonthlyCalls };
