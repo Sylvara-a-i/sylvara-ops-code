@@ -6,7 +6,7 @@ const { HEX } = require('../sales-demo/visit-journal');
 const { createHostReceiver } = require('./host-link');
 const { observationStages } = require('./supervision');
 const { requireArchive, authorizeReview, saveReview } = require('./conversation-archive');
-const { policyDigest, verifyIncoming, token, toolArguments } = require('./openai-protocol');
+const { policyDigest, verifyIncoming, token, toolArguments, verifyBackendTokens } = require('./openai-protocol');
 
 function signedPacket(payload, webhookSecret, nowMs) {
   const { body, headers } = payload;
@@ -19,10 +19,9 @@ function signedPacket(payload, webhookSecret, nowMs) {
 
 function terminalEvidence(data) {
   const { reason, usageSeconds, verified, backendTokens } = data;
-  exact(backendTokens, ['inputTokens', 'outputTokens']);
+  verifyBackendTokens(backendTokens);
   check(['remote_hangup', 'close_requested', 'expired', 'content', 'connection_lost', 'unknown'].includes(reason)
-    && typeof verified === 'boolean' && Object.values(backendTokens).every(x => Number.isSafeInteger(x) && x >= 0)
-    && Number.isSafeInteger(backendTokens.inputTokens + backendTokens.outputTokens)
+    && typeof verified === 'boolean'
     && (usageSeconds === null || (Number.isSafeInteger(usageSeconds) && usageSeconds >= 0))
     && (!verified || (reason === 'remote_hangup' && usageSeconds > 0)));
   return { eventId: token(data.eventId), reason, usageSeconds, verified, backendTokens };

@@ -203,6 +203,56 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
   assert.equal(f.closes(), 1);
 });
 
+test('completed responses retain disjoint cache totals once without changing the voice interval', async () => {
+  const f = fixture();
+  await f.start();
+  for (const id of ['first', 'second']) {
+    await f.response('response.created', { response: { id } });
+    const details = { cached_tokens: id === 'first' ? 0 : 70, cache_write_tokens: 20,
+      cache_write_tokens_details: { ttl_30m_tokens: 15, ttl_12h_tokens: 5 }, unrelated: 'discard' };
+    const event = JSON.stringify({ type: 'response.event', event_id: id, delegation_id: 'task',
+      event: { type: 'response.completed', response: { id, status: 'completed', usage: {
+        input_tokens: 100, output_tokens: 8, total_tokens: 108, input_tokens_details: details,
+      } } } });
+    assert.equal(await f.receive(event), 'completed');
+    assert.equal(await f.receive(event), 'replay');
+  }
+  assert.equal(await f.close(), 'closed');
+  assert.equal(f.terminals.length, 1);
+  assert.equal(f.terminals[0].usageSeconds, 60);
+  const tokens = f.terminals[0].backendTokens;
+  assert.ok(Object.isFrozen(tokens));
+  assert.deepEqual(tokens, { inputTokens: 200, outputTokens: 16, cachedInputTokens: 70,
+    cacheWriteTokens: 40, cacheWrite30mTokens: 30, cacheWrite12hTokens: 10 });
+});
+
+test('missing or inconsistent optional usage never becomes a zero or a partial session discount', async () => {
+  const complete = { cached_tokens: 30, cache_write_tokens: 20,
+    cache_write_tokens_details: { ttl_30m_tokens: 20, ttl_12h_tokens: 0 } };
+  for (const [details, expected] of [
+    [{ cached_tokens: 0 }, { cachedInputTokens: 30 }],
+    [{ cached_tokens: 10, cache_write_tokens: 5 }, { cachedInputTokens: 40, cacheWriteTokens: 25 }],
+    [null, {}], [undefined, {}], [{ cached_tokens: -1 }, {}], [{ cached_tokens: 1.5 }, {}],
+    [{ cached_tokens: '1' }, {}], [{ cached_tokens: 101 }, {}],
+    [{ ...complete, cached_tokens: 90 }, {}], [{ ...complete, cache_write_tokens: 21 }, {}],
+    [{ ...complete, cache_write_tokens_details: { ttl_30m_tokens: 20 } }, {}],
+  ]) {
+    for (const order of [[details, complete], [complete, details]]) {
+      const f = fixture();
+      await f.start();
+      for (const [index, detail] of order.entries()) {
+        const id = 'item_' + index;
+        await f.response('response.created', { response: { id } });
+        await f.response('response.completed', { response: { id, status: 'completed', usage: {
+          input_tokens: 100, output_tokens: 1, total_tokens: 101, input_tokens_details: detail,
+        } } });
+      }
+      assert.equal(await f.close(), 'closed');
+      assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 200, outputTokens: 2, ...expected });
+    }
+  }
+});
+
 test('Live may omit either disabled setting on both snapshots only when accept explicitly disabled it', async () => {
   for (const omission of ['store', 'audio', 'both']) {
     const f = fixture();

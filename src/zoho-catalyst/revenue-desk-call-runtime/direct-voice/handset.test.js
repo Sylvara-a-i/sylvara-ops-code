@@ -130,9 +130,28 @@ test('one inbound acknowledgment of a corrected draft yields one independently t
   assert.equal(await authority().settle(), 'held');
 });
 
+test('a cold control host refuses contradictory supplier counters before reserving the terminal', async t => {
+  const s = setup('hold');
+  await s.connect(t);
+  const identity = s.actions.find(action => action.action === 'attach').payload;
+  const usage = { inputTokens: 20, outputTokens: 2, cachedInputTokens: 7, cacheWriteTokens: 5 };
+  for (const backendTokens of [
+    { ...usage, cachedInputTokens: -1 }, { ...usage, cacheWriteTokens: 14 },
+    { ...usage, cacheWrite30mTokens: 2 }, { ...usage, cacheWrite30mTokens: 3, cacheWrite12hTokens: 1 },
+    { ...usage, extra: 'discard' }, { inputTokens: 20, outputTokens: 2, cacheWriteTokens: 0 },
+  ]) {
+    assert.equal(await s.run('terminal', { ...identity, eventId: 'terminal', reason: 'remote_hangup',
+      usageSeconds: 20, verified: true, backendTokens }), 'held');
+  }
+  assert.equal(await s.read('terminal'), null);
+  assert.equal(s.f.count('request'), 0);
+});
+
 test('a preapproved unmeasured phone check saves the request while explicitly withholding usage', async t => {
   const s = setup('hold');
   const { f, state, read, authority } = s;
+  state.inputTokenDetails = { cached_tokens: 2, cache_write_tokens: 3,
+    cache_write_tokens_details: { ttl_30m_tokens: 2, ttl_12h_tokens: 1 }, unrelated: 'discard' };
   const expected = { release: s.settings.release, revision: f.options.selector.revision };
   const originalReader = f.options.readConfirmation;
   const queries = [];
@@ -174,6 +193,9 @@ test('a preapproved unmeasured phone check saves the request while explicitly wi
   assert.equal(usage.status, 'held');
   assert.equal(usage.billable, false);
   assert.equal(usage.supplierSeconds, 20);
+  assert.deepEqual(usage.backendTokens, { inputTokens: 21, outputTokens: 9, cachedInputTokens: 6,
+    cacheWriteTokens: 9, cacheWrite30mTokens: 6, cacheWrite12hTokens: 3 });
+  assert.deepEqual(usage.backendTokens, (await read('terminal')).backendTokens);
   for (const field of ['durationMs', 'connectedAtMs', 'closedAtMs']) assert.equal(Object.hasOwn(usage, field), false);
   assert.equal(f.count('request'), 1);
   assert.equal(state.messages.length, 0);
