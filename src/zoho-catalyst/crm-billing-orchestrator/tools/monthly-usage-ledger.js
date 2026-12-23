@@ -516,9 +516,12 @@ function createMonthlyUsageLedger(db, owner) {
       else if (comparing) requireEvidence(snapshot.service.startedAtMs < startMs && observedAtMs >= endMs,
         "invoice_month_unverified");
       const { month, referenceKey, account, parents } = bindMonth(link, batch, retainEnd);
-      // Usage can be incomplete even when the subscription end is known.
-      // Preserve exact intervals for aggregate rounding and hold all other gaps.
-      const holds = preview.allowanceScenario.holds.filter(h => h !== "fractional_voice_rounding_unresolved");
+      // Keep exact intervals for review and keep the initial plan separate.
+      // Two partial calls can add to a whole minute while the policy for
+      // those calls is still unresolved. Never match usage on that basis.
+      const comparingUsage = comparing && !initial && !empty;
+      const holds = preview.allowanceScenario.holds.filter(h =>
+        comparingUsage || h !== "fractional_voice_rounding_unresolved");
       requireEvidence(!holds.length, holds[0]);
       const sessions = sessionIndex(snapshot.voice, scope, scenario, snapshot.service, account);
       // A retained projection cannot be moved to another allowance or

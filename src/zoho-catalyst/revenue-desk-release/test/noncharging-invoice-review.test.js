@@ -297,6 +297,33 @@ test('exact allowance and overage match one charge and one invoice posting witho
   }
 });
 
+test('a whole monthly total cannot clear unresolved partial calls on a recurring invoice', t => {
+  for (const [minutes, subtotal] of [[0, 10000], [49, 10000], [50, 10037]]) {
+    const { batch, ledger, db, seed, observe, review } = setup(t, minutes);
+    const { scenario } = batch;
+    scenario.records.push(call('first_part', 30000, january.startMs + 3600000),
+      call('second_part', 30000, january.startMs + 3700000));
+    Object.assign(batch, month(scenario));
+    seed();
+    scenario.records.forEach((_, i) => {
+      assert.equal(observe('inv_a', 1, 'invoiced', 1, i).state, 'invoiced');
+    });
+    const before = ledger.reviewMonth(batch);
+    assert.equal(before.monthlyVoice.durationMs, (minutes + 1) * 60000);
+    assert.equal(before.monthlyVoice.basePlusVoiceMinor, subtotal);
+    assert.equal(before.allowanceScenario.voice.overageMinor, null);
+    db.exec('PRAGMA query_only = ON');
+    const packet = records(batch, 'inv_a', subtotal);
+    check(review(batch, packet), 'usage_unresolved');
+    const held = ledger.reviewInvoicedMonth(batch, 'inv_a', []);
+    assert.equal(held.status, 'reconciliation_required');
+    assert.deepEqual(held.holds, ['fractional_voice_rounding_unresolved']);
+    assert.equal(held.chargeMinor, null);
+    db.exec('PRAGMA query_only = OFF');
+    assert.deepEqual(ledger.reviewMonth(batch), before);
+  }
+});
+
 test('a credit note cannot stand in for cash when both invoices show paid', t => {
   const { batch, seed, observe, review } = setup(t);
   seed();
@@ -367,7 +394,7 @@ function firstCycle(t, minutes = 0) {
 }
 
 test('an initial plan charge is separate from usage even with an overage in the activation month', t => {
-  for (const minutes of [0, 51]) {
+  for (const minutes of [0, 50.5, 51]) {
     const { batch, db, ledger, seed, review, packet } = firstCycle(t, minutes);
     seed();
     const prior = ledger.reviewMonth(batch);
