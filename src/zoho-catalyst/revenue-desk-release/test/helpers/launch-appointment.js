@@ -9,7 +9,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { isDeepStrictEqual } = require('node:util');
 const { launchOperationKey } = require('../../../revenue-desk-call-runtime/launch-catch-handoff');
-const { reviewReference } = require('../../lib/launch-appointment');
+const { reviewReference, serviceReference } = require('../../lib/launch-appointment');
 
 // Synthetic, local-only pairing. A second connection or a new process can
 // inspect the same claims and records without retaining a workflow instance.
@@ -39,6 +39,7 @@ function appointmentFixture({
     + "CREATE UNIQUE INDEX IF NOT EXISTS selection_events ON selections(op, json_extract(body, '$.eventId'));"
     + 'CREATE TABLE IF NOT EXISTS review_versions (op TEXT, callId TEXT, ref TEXT NOT NULL,'
     + ' PRIMARY KEY(op, callId)) STRICT;'
+    + 'CREATE TABLE IF NOT EXISTS service_versions (shop TEXT PRIMARY KEY, ref TEXT NOT NULL) STRICT;'
     + 'CREATE TABLE IF NOT EXISTS visits (op TEXT PRIMARY KEY, shop TEXT, resource TEXT, job TEXT,'
     + ' begins INTEGER, ends INTEGER, body TEXT NOT NULL, UNIQUE(shop, job)) STRICT;'
     + 'CREATE TABLE IF NOT EXISTS jobs (shop TEXT, job TEXT, version TEXT, body TEXT NOT NULL,'
@@ -101,6 +102,15 @@ function appointmentFixture({
     resourceId: policy.resourceId, version: 'opening-one' }];
   const calls = { insertClaim: 0, reserve: 0, saveJob: 0 };
   const reviewRef = () => reviewReference(keySecret, operationKey, review);
+  const serviceRef = () => serviceReference(keySecret, paid);
+  let observedService = serviceRef();
+  db.prepare('INSERT OR IGNORE INTO service_versions VALUES (?, ?)').run(shop, observedService);
+  function publishService() {
+    const next = serviceRef();
+    assert.equal(db.prepare('UPDATE service_versions SET ref=? WHERE shop=? AND ref=?')
+      .run(next, shop, observedService).changes, 1);
+    observedService = next;
+  }
   let observedReview = reviewRef();
   db.prepare('INSERT OR IGNORE INTO review_versions VALUES (?, ?, ?)').run(operationKey, callId, observedReview);
   // A separate fictional intake worker can publish a correction at any
@@ -122,10 +132,12 @@ function appointmentFixture({
   const currentChoice = "(SELECT CASE WHEN accepted=1 THEN 'selection-' || revision END" + latest + ') = ?'
     + ' AND EXISTS (SELECT 1 FROM origin_calls WHERE op=? AND callId=? AND endedAtMs IS NULL'
     + " AND state='active' AND competingEffect='none')"
-    + ' AND EXISTS (SELECT 1 FROM review_versions WHERE op=? AND callId=? AND ref=?)';
-  function writeConditions(op, decision, expectedReviewRef) {
+    + ' AND EXISTS (SELECT 1 FROM review_versions WHERE op=? AND callId=? AND ref=?)'
+    + ' AND EXISTS (SELECT 1 FROM service_versions WHERE shop=? AND ref=?)';
+  function writeConditions(op, decision, expectedReviewRef, expectedServiceRef) {
     return [op, decision.selectionId, op, decision.callId, op, decision.callId,
-      expectedReviewRef === reviewRef() ? expectedReviewRef : null];
+      expectedReviewRef === reviewRef() ? expectedReviewRef : null,
+      shop, expectedServiceRef === serviceRef() ? expectedServiceRef : null];
   }
   function readCall(key) {
     const row = db.prepare('SELECT body, callId, connectedAtMs, endedAtMs, state, competingEffect'
@@ -151,7 +163,8 @@ function appointmentFixture({
     return read(record);
   }
   const adapter = {
-    readPaid: () => read(paid),
+    readPaid: () => db.prepare('SELECT 1 FROM service_versions WHERE shop=? AND ref=?')
+      .get(shop, observedService) ? read(paid) : [],
     readReview: () => db.prepare('SELECT 1 FROM review_versions WHERE op=? AND callId=? AND ref=?')
       .get(operationKey, callId, observedReview)
       ? read({ ...identity, data: review }) : [],
@@ -164,15 +177,15 @@ function appointmentFixture({
         slot.startMs - (key.beforeMinutes + key.travelMinutes) * 60_000).n })) }),
     readJob: () => read(job()),
     readAppointment: () => read(visit()),
-    insertClaim({ notAfterMs, expectedReviewRef, ...record }) {
+    insertClaim({ notAfterMs, expectedReviewRef, expectedServiceRef, ...record }) {
       calls.insertClaim++;
       if (!Number.isSafeInteger(notAfterMs) || clock.now >= notAfterMs) return false;
       const choice = record.data.consent;
       return db.prepare('INSERT INTO claims SELECT ?, ? WHERE ' + currentChoice + ' ON CONFLICT DO NOTHING')
         .run(record.operationKey, JSON.stringify(record),
-          ...writeConditions(record.operationKey, choice, expectedReviewRef)).changes === 1;
+          ...writeConditions(record.operationKey, choice, expectedReviewRef, expectedServiceRef)).changes === 1;
     },
-    reserve({ expectedVersion, capacity, data, notAfterMs, expectedReviewRef, ...key }) {
+    reserve({ expectedVersion, capacity, data, notAfterMs, expectedReviewRef, expectedServiceRef, ...key }) {
       calls.reserve++;
       if (!Number.isSafeInteger(notAfterMs) || clock.now >= notAfterMs || clock.now >= data.fromMs) return false;
       if (!slots.some(slot => slot.slotId === data.slotId && slot.version === expectedVersion
@@ -185,9 +198,9 @@ function appointmentFixture({
         + overlapping + ') < ? AND ' + currentChoice + ' ON CONFLICT DO NOTHING')
         .run(key.operationKey, shop, data.resourceId, data.jobId, data.fromMs, data.untilMs, JSON.stringify(record),
           shop, data.resourceId, data.untilMs, data.fromMs, capacity,
-          ...writeConditions(key.operationKey, data, expectedReviewRef)).changes === 1;
+          ...writeConditions(key.operationKey, data, expectedReviewRef, expectedServiceRef)).changes === 1;
     },
-    saveJob({ job: expected, expectedVersion, patch, notAfterMs, expectedReviewRef, ...key }) {
+    saveJob({ job: expected, expectedVersion, patch, notAfterMs, expectedReviewRef, expectedServiceRef, ...key }) {
       calls.saveJob++;
       if (!Number.isSafeInteger(notAfterMs) || clock.now >= notAfterMs) return false;
       const { intake, ...chosen } = patch.booking;
@@ -201,7 +214,7 @@ function appointmentFixture({
         + ' AND EXISTS (SELECT 1 FROM visits WHERE op=? AND body=?) AND ' + currentChoice)
         .run(JSON.stringify(record), record.data.version, shop, expected.jobId, expectedVersion,
           key.operationKey, JSON.stringify(current),
-          ...writeConditions(key.operationKey, chosen, expectedReviewRef)).changes === 1;
+          ...writeConditions(key.operationKey, chosen, expectedReviewRef, expectedServiceRef)).changes === 1;
     },
   };
 
@@ -237,7 +250,8 @@ function appointmentFixture({
     db.prepare('UPDATE visits SET body=? WHERE op=?').run(JSON.stringify(record), operationKey);
   }
   return { config: { ...scope, keySecret, policy, adapter, paidOwner, now: () => clock.now }, request: { logicalRequestId },
-    selection, calls, review, publishReview, paid, slots, clock, job, visit, editJob, editAppointment, endCall, recordEffect, admission,
+    selection, calls, review, publishReview, paid, publishService, slots, clock, job, visit, editJob, editAppointment,
+    endCall, recordEffect, admission,
     close: () => db.close() };
 }
 

@@ -72,7 +72,9 @@ function journey(input = proposal()) {
     calls.set(callRef, sample);
     return sample;
   }
-  const readState = async () => structuredClone({ ...state, observedAt: now(), validUntil: now() + 5000 });
+  const readState = async () => structuredClone({ ...state, observedAt: now(), validUntil: now() + 5000,
+    stop: { source: 'independent_stop_readback', complete: true, scope: { ...binding.scope },
+      deploymentId, activationRef, observedAt: now(), at: held.at, reason: held.at === null ? null : 'client_requested_stop' } });
   async function claim({ expected, entry, deadline, expectedConnections, expectedConsent, expectedOffer, row }, signal) {
     const snapshot = await readState();
     // One synchronous check and insert into the same memory partition.

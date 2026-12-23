@@ -56,7 +56,7 @@ function setup(timing) {
     await s.finishCarrier();
   }
 
-  return { ...s, read, connect, draft, correction, key, finish };
+  return { ...s, read, connect, draft, correction, key, finish, journal, permit };
 }
 
 test('the independent correction is private to one approved fictional phone visit', () => {
@@ -211,6 +211,75 @@ test('an unmeasured test refuses a final arriving inside the carrier end second'
   assert.equal(await s.key(), 'acknowledged');
   s.state.at = NOW + 32000;
   assert.equal(await s.f.tool(3, true), 'received');
+  assert.equal(await s.f.close(), 'closed');
+  await s.finishCarrier();
+  assert.equal(await s.authority().settle(), 'held');
+  assert.equal(s.f.count('request'), 0);
+});
+
+// Pause the synthetic writer once the final revision exists but before
+// control has returned to the worker that owns the restricted intake.
+function afterReservation(s, action) {
+  const { state } = s.f.db;
+  state.pauseAction = 'call_progress';
+  state.pauseCommand = async () => {
+    if (!await s.read('revision/3')) return;
+    state.pauseAction = null;
+    await action();
+  };
+}
+
+test('a veto or lost authority during the last reservation keeps the final intake out of storage', async t => {
+  for (const fault of ['revoked', 'control_stop', 'stop', 'denied', 'unreadable', 'ended', 'late', 'expired']) {
+    const s = setup();
+    const { f, state, journal, permit, read } = s;
+    await s.connect(t);
+    assert.equal(await s.draft(), 'received');
+    assert.equal(await s.correction(), 'received');
+    assert.equal(await s.key(), 'acknowledged');
+    const { callKey } = await journal.read('visit', permit);
+    const approval = f.options.readApproval;
+    let paused = false;
+    f.options.readApproval = (...args) => {
+      if (paused && fault === 'unreadable') throw new Error('Unavailable.');
+      return approval(...args);
+    };
+    afterReservation(s, async () => {
+      paused = true;
+      if (fault === 'denied') state.approval = false;
+      if (fault === 'expired') state.at = s.settings.expiresAt;
+      if (fault === 'late') state.at += f.options.timeoutMs;
+      if (fault === 'ended') await s.carrier('closed', { CallStatus: 'completed', CallDuration: '22' });
+      if (['revoked', 'control_stop', 'stop'].includes(fault)) {
+        await journal.record(fault, fault === 'revoked' ? permit : callKey, true);
+      }
+    });
+    state.at = NOW + 22000;
+    const status = await f.tool(3, true);
+    assert.ok(paused, fault);
+    assert.ok(await read('final') === null, fault);
+    assert.equal(status, 'hold', fault);
+    const reservation = await read('revision/3');
+    assert.ok(reservation?.terminal && await journal.read('tool', reservation.event) === callKey);
+    state.approval = true;
+    f.options.readApproval = approval;
+    const last = s.actions.filter(row => row.action === 'tool').at(-1);
+    assert.equal(await s.run('tool', last.payload), 'held', fault);
+    assert.ok(await read('final') === null, fault);
+    assert.equal(f.count('request') + state.messages.length, 0);
+  }
+});
+
+test('a slow reservation cannot backdate a handset final across the carrier end second', async t => {
+  const s = setup('hold');
+  await s.connect(t);
+  assert.equal(await s.draft(), 'received');
+  assert.equal(await s.correction(), 'received');
+  assert.equal(await s.key(), 'acknowledged');
+  afterReservation(s, () => { s.state.at += 100; });
+  s.state.at = NOW + 31900;
+  assert.equal(await s.f.tool(3, true), 'received');
+  assert.equal((await s.read('final')).at, NOW + 32000);
   assert.equal(await s.f.close(), 'closed');
   await s.finishCarrier();
   assert.equal(await s.authority().settle(), 'held');

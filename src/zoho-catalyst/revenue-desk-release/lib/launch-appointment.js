@@ -49,6 +49,12 @@ function reviewReference(keySecret, operationKey, review) {
   return keyedDigest(keySecret, 'launch-appointment-review/1', [operationKey, JSON.stringify(snapshot(review))]);
 }
 
+// Use the same commitment on the offer and each conditional write. Fresh
+// observation times can change without changing the underlying authorization.
+function serviceReference(keySecret, { entry, acceptance, service }) {
+  return keyedDigest(keySecret, 'launch-active-service/1', [JSON.stringify(snapshot([entry, acceptance, service]))]);
+}
+
 /**
  * Development only. The host supplies one approved pairing and independently
  * scoped readers. The caller cannot choose identities, versions or permissions.
@@ -152,7 +158,7 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       // system. Require the receiver to enforce this exclusive deadline on
       // the conditional write, including claims and the final job update.
       function write(name, command) {
-        return invoke(name, snapshot({ ...identity, ...command, expectedReviewRef,
+        return invoke(name, snapshot({ ...identity, ...command, expectedReviewRef, expectedServiceRef: service,
           notAfterMs: Math.min(validUntil, deadline) }));
       }
 
@@ -176,7 +182,7 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       let activeSince = setup?.effectiveAt ?? 0;
       async function paidEvidence() {
         // Keep the private owner and commercial evidence on the host. Only
-        // a keyed commitment enters the offer, never a CRM or Billing payload.
+        // a keyed commitment enters the offer and writes, never the private records.
         const start = current();
         const [proof] = records(await invoke('readPaid', serviceLookup), 1);
         check(activePaidService(proof, owner, scope)
@@ -185,8 +191,7 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         activeSince = Math.max(activeSince, proof.service.startedAtMs);
         validUntil = Math.min(validUntil, proof.validUntil, proof.observedAt + 60_000);
         current();
-        return keyedDigest(keySecret, 'launch-active-service/1',
-          [JSON.stringify([proof.entry, proof.acceptance, proof.service])]);
+        return serviceReference(keySecret, proof);
       }
 
       await location();
@@ -208,10 +213,17 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         failure = restriction(latest, calendar.policy) ?? 'review_changed';
         check(same(latest, review));
       };
-      const fresh = async () => {
-        await currentReview();
-        check(await paidEvidence() === service);
+      const currentPaid = async () => check(await paidEvidence() === service);
+      const currentAuthority = async () => {
         await location();
+        await currentPaid();
+      };
+      // The caller, calendar and CRM can change while paid access is being
+      // checked. Keep the check between reads, then verify the installation
+      // and paid owner again at the write or confirmation boundary.
+      const beforeReadback = async () => {
+        await currentReview();
+        await currentPaid();
       };
 
       async function readCall() {
@@ -285,10 +297,11 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
           booking: { ...visit(slot, consent), appointmentId: visitId, intake: review.intake } };
       }
 
-      // Keep caller ownership, choice and contact checks after the record
-      // comparisons. A transfer or hang-up can happen during either read.
-      // Admission was checked before the pair and is historical.
+      // Recheck service after the records. Keep the final caller observations
+      // after that permission check too, so a hang-up or transfer during it
+      // cannot produce a live confirmation. Admission is historical.
       async function finalCallerCheck(consent) {
+        await currentAuthority();
         await currentSelection(consent);
         const { admission, ...original } = sourceCall;
         const latest = await read('readCall');
@@ -318,7 +331,8 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
           : { lastChange: { operationKey, previousVersion: crmVersion } };
         check(unlinked || (id(saved?.version) && saved.version !== crmVersion
           && same(saved, { ...job, ...patch(slot, consent, visitId), ...change, version: saved.version })));
-        await fresh();
+        await beforeReadback();
+        await location();
         await currentCall();
         // Staff may have edited either record during those checks. Require
         // the same CRM revision (even for the original open job), then the
@@ -376,8 +390,9 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         if (!available.length) return result('office_review', 'no_opening');
         const [slot] = available;
         validUntil = Math.min(validUntil, slot.fromMs);
-        await fresh();
+        await currentReview();
         await currentCall();
+        await currentAuthority();
         await currentReview();
         const issued = current();
         return result('offered', 'selection_required', { slotId: slot.slotId,
@@ -398,8 +413,9 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       const proposed = snapshot({ nonce: randomBytes(16).toString('hex'), slot, consent });
       // One durable owner per company and logical request across restarts,
       // corrections and retries. Never re-enter a partially completed write.
-      await fresh();
+      await currentReview();
       await currentCall();
+      await currentAuthority();
       claimed = true;
       const inserted = await write('insertClaim', { data: proposed });
       const claimedRow = await read('readClaim');
@@ -408,26 +424,29 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       if (!(await openings()).some(item => same(item, slot)) || !await openJob()
         || await read('readAppointment', undefined, true)) return result('reconcile', 'selection_changed');
       await currentSelection(consent);
-      await fresh();
+      await beforeReadback();
       await currentSelection(consent);
       await currentCall();
+      await currentAuthority();
       // Distinct requests can contend for the same resource. A unique request
       // key cannot protect capacity. The adapter must condition the insert on
       // the current resource version, interval capacity and absence of this job.
       // Claim, reserve and save must also condition each write on the same
-      // active call, no competing effect and the latest affirmative choice.
+      // active paid service and installation, active call, no competing
+      // effect and the latest affirmative choice.
       const reserved = await write('reserve', { data: visit(slot, consent),
         expectedVersion: slot.version, capacity: calendar.policy.capacity });
       if (reserved !== true) return result('reconcile', 'reservation_conflict');
       const { appointmentId: reservedId } = await appointment(slot, consent, null);
       if (!await openJob()) return result('reconcile', 'job_changed');
-      await fresh();
+      await beforeReadback();
       // A dispatcher can cancel or move the original visit while we check
       // the service. The receiver must also condition the actual CRM change
       // on the still-scheduled visit in the proposed booking.
       await appointment(slot, consent, reservedId);
       await currentSelection(consent);
       await currentCall();
+      await currentAuthority();
       const saved = await write('saveJob', { job, expectedVersion: crmVersion,
         patch: patch(slot, consent, reservedId) });
       if (saved !== true) {
@@ -450,4 +469,4 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
 }
 
 module.exports = { createLaunchAppointment, createPairingExercise, isVerifiedBooking, isInstalledBooking,
-  isInstalledCalendarOnly, isInstalledReversal, reviewReference };
+  isInstalledCalendarOnly, isInstalledReversal, reviewReference, serviceReference };

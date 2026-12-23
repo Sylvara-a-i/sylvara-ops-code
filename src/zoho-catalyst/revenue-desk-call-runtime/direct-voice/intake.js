@@ -124,7 +124,17 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       check(await claim('tool', event, callKey, signal));
       check(await claim('revision/' + revision, callKey, { session, terminal, event, ...confirmation }, signal));
       if (terminal) {
-        check(await claim('final', callKey, { session, revision, event, at, ended, facts }, signal));
+        // Both reservations remain spent if a Stop or loss of permission
+        // occurred during their writes. Recheck before storing contact data.
+        const current = visit.mode === 'qualification'
+          ? await carrier.observation(callKey, signal, command && { ...command, attached: true })
+          : { at, ended };
+        check(current.at >= at && current.at - at < timeoutMs && (!handset || !current.ended));
+        // A handset receipt must precede both observations. Use the later
+        // one for its end window. Other calls still need independent proof
+        // of confirmation by the original tool observation.
+        check(await claim('final', callKey, { session, revision, event,
+          at: handset ? current.at : at, ended: ended || current.ended, facts }, signal));
       }
       await carrier.open(callKey, signal);
       return true;
