@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { bounded } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
 const { createLocationSettings } = require('./location-settings');
+const { installedOfficeReview } = require('./launch-installed-office');
 const { reviewCoverage, reviewSchedule } = require('./launch-coverage');
 const { schedule, id, time, snapshot } = require('./launch-appointment-policy');
 const { exact, records, reference } = require('./carrier-evidence');
@@ -97,6 +98,10 @@ function createLaunchSetup(input) {
   const scope = Object.freeze({ companyId: binding.companyId, locationId,
     environment: binding.environment, profile: binding.profile });
 
+  // Transfer eligibility uses the approved job scope even in office-only
+  // mode. Do not expose slot lengths or calendar authority to this reader.
+  const services = Object.freeze(calendar.services.map(({ code, intent }) => Object.freeze({ code, intent })));
+
   function dryRun(draft, at) {
     const revision = settings.inspectDraft(draft, at);
     const selected = site.presets[revision.option];
@@ -109,14 +114,15 @@ function createLaunchSetup(input) {
       appointments: selected.allowRoutineBooking ? Object.freeze({ binding, locationId,
         ownerId, backupOwnerId, pairingId, integrationVersion,
         policyVersion: ruleVersion, policy: calendar }) : null,
-      transfer: transfer ? Object.freeze({ binding, locationId, ruleVersion, transferHours,
+      transfer: transfer ? Object.freeze({ binding, locationId, ruleVersion, transferHours, services,
         newCaller: selected.newCaller, existingCaller: selected.existingCaller }) : null,
       status: 'draft', runtimeAuthority: false });
   }
 
-  async function verify(draft, { readApproval, readRelease, now = Date.now, timeoutMs = 5000 } = {}) {
+  async function verify(draft, { readApproval, readRelease, now = Date.now, timeoutMs = 5000, signal } = {}) {
     const controller = new AbortController();
     try {
+      const stop = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
       requireValid(typeof readApproval === 'function' && typeof readRelease === 'function'
         && readApproval !== readRelease && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
       let last = now(), validUntil = Infinity;
@@ -125,13 +131,14 @@ function createLaunchSetup(input) {
       const { revision } = plan;
       const lookup = Object.freeze({ ...settings.key, ruleVersion: revision.ruleVersion });
       function clock() {
+        stop.throwIfAborted();
         const at = now();
         requireValid(time(last) && time(at) && at >= last && time(deadline) && at < Math.min(deadline, validUntil));
         return last = at;
       }
       async function read(reader, fields) {
         const start = clock();
-        const [row] = records(snapshot(await bounded(() => reader(lookup, controller.signal),
+        const [row] = records(snapshot(await bounded(() => reader(lookup, stop),
           Math.min(deadline, validUntil) - start)), 1);
         requireValid(exact(row, fields) && row.scope === lookup.scope && row.catalog === lookup.catalog
           && row.ruleVersion === lookup.ruleVersion && reference(row.approvalId)
@@ -153,35 +160,59 @@ function createLaunchSetup(input) {
         && installed.routeRef === plan.coverage.routeRef && installed.reportDestinationId === reportDestinationId
         && installed.pairingId === pairingId && installed.integrationVersion === integrationVersion);
       requireValid(isDeepStrictEqual(approval, await read(readApproval, approvalFields)));
+      requireValid(isDeepStrictEqual(installed, await read(readRelease, readbackFields)));
       const result = Object.freeze({ ...plan, status: 'matched', approvedAt: approval.approvedAt,
         activationReference: installed.activationReference, effectiveAt: installed.observedRuleAt,
         observedAt: clock(), validUntil });
       // A new approval can share a timestamp with the old one. Match both
       // complete observations before reusing even a short-lived review.
-      versions.set(result, { approval, installed, now, refresh: () =>
-        verify(revision, { readApproval, readRelease, now, timeoutMs }) });
+      versions.set(result, { approval, installed, now, readApproval, readRelease, refresh: signal =>
+        verify(revision, { readApproval, readRelease, now, timeoutMs, signal }) });
       return result;
     } catch { return null; }
     finally { controller.abort(); }
   }
 
-  return Object.freeze({ key: settings.key, initial: settings.initial, editor: settings.editor, office: settings.office,
-    dryRun, verify });
+  // Keep the smaller policy's two checks around its office decision. Each
+  // must refresh the entire installation using the original readers. A
+  // draft or a six-field status projection alone cannot prove permission.
+  function office({ setup, paid, readReview, readAcceptance, timeoutMs = 5000, ...extra } = {}) {
+    const saved = versions.get(setup);
+    requireValid(saved && setup.scope === scope && exact(extra, [])
+      && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
+    const review = installedOfficeReview(setup, paid, { readReview, readAcceptance,
+      readApproval: saved.readApproval, readRelease: saved.readRelease }, saved.now);
+    return settings.office({ approved: setup.revision, readReview: review, readAcceptance, now: saved.now, timeoutMs,
+      async readRelease(key, signal) {
+        const current = await refreshSetup(setup, signal);
+        requireValid(current && key === settings.key);
+        return [{ ...key, ruleVersion: current.revision.ruleVersion, status: saved.installed.status,
+          observedAt: current.observedAt, validUntil: Math.min(setup.validUntil, current.validUntil) }];
+      } });
+  }
+
+  return Object.freeze({ key: settings.key, initial: settings.initial, editor: settings.editor, office, dryRun, verify });
 }
 
-async function currentSetupExpiry(assessment) {
+async function refreshSetup(assessment, signal) {
   try {
     const saved = versions.get(assessment);
-    if (!saved || saved.now() >= assessment.validUntil) return null;
-    const current = await saved.refresh();
+    const start = saved?.now();
+    if (!time(start) || start < assessment.observedAt || start >= assessment.validUntil) return null;
+    const current = await saved.refresh(signal);
     const fresh = versions.get(current);
-    if (!fresh || current.observedAt < assessment.observedAt || current.observedAt >= assessment.validUntil
+    if (!fresh || current.observedAt < start || current.observedAt >= assessment.validUntil
       || !isDeepStrictEqual(saved.approval, fresh.approval) || !isDeepStrictEqual(saved.installed, fresh.installed)) {
       return null;
     }
-    return Math.min(assessment.validUntil, current.validUntil);
+    return current;
   }
   catch { return null; }
+}
+
+async function currentSetupExpiry(assessment) {
+  const current = await refreshSetup(assessment);
+  return current ? Math.min(assessment.validUntil, current.validUntil) : null;
 }
 
 module.exports = { createLaunchSetup, currentSetupExpiry, isVerifiedSetup: value => versions.has(value),

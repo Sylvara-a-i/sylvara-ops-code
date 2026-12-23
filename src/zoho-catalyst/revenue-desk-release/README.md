@@ -301,6 +301,20 @@ only after the office reconciles outcomes and the required approvals hold.
 the deployed gateway. It grants no entitlement and has no network client.
 The [tests](test/launch-office-policy.test.js) use two synthetic companies.
 
+For an installed location, call `location.office({ setup, paid, readReview,
+readAcceptance })` on the instance from `createLaunchSetup`. Use its current
+verified setup. A draft or a short status row cannot replace the independent
+release and approval checks. The [installed reader](lib/launch-installed-office.js)
+requires the paid owner, origin, entry evidence, acceptance, terms version and
+three distinct readers for service, admission and call. Use the same paid
+identity at renewal. A test completion alone supplies no paid authority.
+
+Recheck these facts after the office decision. An ended call can retain
+an already approved callback in a monitored queue. A separately approved
+fallback can survive a definitively unavailable or out-of-hours destination.
+An uncertain attempt stays with the reviewer. Never initiate a transfer
+after hangup or infer a successful bridge from an accepted response.
+
 Pin the binding and reviewed rule at construction. Supply a bounded, authenticated
 reader that joins current service permission, consent, qualification, the last
 confirmed number and office status for the exact operation and payload. The
@@ -345,7 +359,17 @@ conflict, even when the office would otherwise accept callbacks.
    timer has been delayed. The host owns the overall deadline and must reject
    incomplete, stale, disconnected or revoked evidence at its source.
 
-Run `node --test test/launch-office-policy.test.js` from this directory.
+Reconcile the completed transfer separately with `createTransferReview`.
+Bind the attempt to the original admission and current issue, area, contact
+reference and revision. Match an approved service and intent, or the exact
+existing job. The same service rules apply in office-only mode. Verify the
+person and the actual bridge with two independent reads. An inconsistent
+attempt stays unconfirmed. Preserve both legs and the earlier AI cutoff.
+
+Run `node --test test/launch-office-policy.test.js test/launch-installed-office.test.js test/launch-transfer.test.js`
+from this directory. Check a revoked grant during the last observation and
+a competing booking. Keep a late claim for reconciliation. Releasing a
+fresh revision cannot erase the old operation.
 Before any separately authorized live use, independently compare the carrier
 connection and the office's affirmative response for the same attempt and
 destination. Check the second business cannot claim it. Test voicemail,

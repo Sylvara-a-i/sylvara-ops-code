@@ -6,14 +6,15 @@ const { coveragePlan } = require('./launch-coverage');
 const { appointmentFixture } = require('./launch-appointment');
 const { THURSDAY } = require('./office-follow-through');
 
-function locationFixture({ companyId = 'fixture-company', locationId = 'fixture-shop', now = () => THURSDAY } = {}) {
+function locationFixture({ companyId = 'fixture-company', locationId = 'fixture-shop', now = () => THURSDAY,
+  coverageMode = 'AfterHoursOnly' } = {}) {
   const route = coveragePlan();
   const line = type => createHash('sha256').update(JSON.stringify([type, companyId, locationId])).digest('hex');
   const binding = { ...route.binding, companyId, destinationId: 'dispatch-' + companyId };
   const pair = appointmentFixture({ binding, locationId });
   const calendar = pair.config.policy;
   pair.close();
-  const regular = { coverageMode: 'AfterHoursOnly', ringSeconds: 0, newCaller: 'callback',
+  const regular = { coverageMode, ringSeconds: 0, newCaller: 'callback',
     existingCaller: 'warm_transfer', callbackFallback: true, backupMinutes: 45, allowRoutineBooking: true };
   const site = { templateVersion: 'plumbing-one', name: 'Example Plumbing', office: 'Dispatch team',
     serviceArea: 'North', binding, locationId, ownerId: 'dispatcher', backupOwnerId: 'supervisor',
