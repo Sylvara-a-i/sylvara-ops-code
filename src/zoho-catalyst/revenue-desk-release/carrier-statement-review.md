@@ -67,6 +67,38 @@ Books mirror and the actual payment evidence. Hold credit applications,
 refunds and split payments for separate review. Roll back by withholding
 the projection and preserving the original ledger and evidence.
 
+### Unanswered calls to the office and supplier costs
+
+For the same complete paid cohort, run
+`reviewTwilioConnectivity(pin, voice, evidence)` to check supplier costs. Use the
+independently verified child call ID to identify the single office leg.
+If a handoff cannot be verified, leave `handoffAtMs` null. Keep the office
+leg in `transferSid` and the original admission and terminal evidence intact.
+Twilio's [completed status](https://www.twilio.com/docs/voice/api/call-resource#notice-about-completed-calls)
+can include a voicemail connection. A [Dial result](https://www.twilio.com/docs/voice/twiml/dial#action)
+alone cannot establish who answered or when a human accepted.
+
+For a busy, unanswered, failed or canceled child call, require the terminal
+Call resource, an observed start in the session, and explicit nulls for
+the unavailable duration and end. Verify these fields on the approved
+account before relying on this projection. Hold unsupported representations,
+unknown starts, live calls, unbound legs, multiple attempts and conflicts.
+A missing price remains pending even when no one answered. Never assume zero.
+
+The cost review returns a total and separate inbound, SIP, handoff and
+other office leg estimates. They are parts of that same total. Each leg
+includes its full reported connectivity cost. Do not allocate a partial
+price to the time before or after a bridge. The result contains no session
+or billing authority. The usage projection still holds an office leg
+without a proven handoff. Reconcile the original record before any retry.
+
+In a private synthetic copy, remove the handoff time but keep a completed
+office leg. Confirm the connectivity expense remains separate and the
+monthly usage input stays withheld. Then check a busy office leg with
+a missing price. Verify a separate read showing zero changes only the cost
+comparison. On disagreement discard the estimate and preserve the original
+receipts and pending invoice for review.
+
 ## Private input
 
 Call `reviewCarrierStatement(scope, { pages, statement })` with plain,

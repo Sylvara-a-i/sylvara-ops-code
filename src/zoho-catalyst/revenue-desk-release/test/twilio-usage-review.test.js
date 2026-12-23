@@ -6,7 +6,7 @@ const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { installOfflineGuard } = require('./helpers/offline-guard');
 const guard = installOfflineGuard();
-const { projectTwilioVoice } = require('../lib/twilio-usage-review');
+const { projectTwilioVoice, reviewTwilioConnectivity } = require('../lib/twilio-usage-review');
 const { createMonthlyUsageLedger } = require('../../crm-billing-orchestrator/tools/monthly-usage-ledger');
 const { owner, month } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-billing-review');
 const { input, call, january } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-usage-allowance');
@@ -65,6 +65,129 @@ function held(data, reason) {
   assert.equal(result.billingAuthority, false);
   assert.equal(result.chargeMinor, null);
 }
+
+const costs = ({ pin, voice, evidence }) => reviewTwilioConnectivity(pin, voice, evidence, () => at);
+
+function attempted(status = 'completed') {
+  const data = fixture({ transferLeadMs: 3000 });
+  data.voice.sessions[0].handoffAtMs = null;
+  if (status !== 'completed') {
+    Object.assign(data.evidence.calls[2], { status, duration: null, end_time: null, price: null, price_unit: null });
+  }
+  return data;
+}
+
+test('whole inbound and office legs stay separate from AI time and the total counts each leg once', () => {
+  const data = fixture();
+  const usage = review(data);
+  const cost = costs(data);
+  assert.equal(cost.evidenceStatus, 'cost_review');
+  assert.deepEqual(cost.connectivity, usage.connectivity);
+  assert.deepEqual(cost.byLeg, {
+    inbound: { currency: 'USD', legs: 2, estimate: '0.0062', pending: 0 },
+    sip: { currency: 'USD', legs: 2, estimate: '0.000000000024', pending: 0 },
+    officeHandoffs: { currency: 'USD', legs: 1, estimate: '0.02', pending: 0 },
+    otherOfficeAttempts: { currency: 'USD', legs: 0, estimate: null, pending: 0 },
+  });
+  assert.equal(cost.voice, undefined);
+  assert.ok(Object.isFrozen(cost.byLeg) && Object.isFrozen(cost.byLeg.officeHandoffs));
+  assert.deepEqual(review(data), usage);
+});
+
+test('a completed office leg without a verified handoff is a supplier cost only', () => {
+  const data = attempted();
+  const original = structuredClone(data);
+  held(data, 'binding');
+  const cost = costs(data);
+  assert.deepEqual(data, original);
+  assert.equal(cost.evidenceStatus, 'cost_review');
+  assert.equal(cost.voice, undefined);
+  assert.equal(cost.billingAuthority, false);
+  assert.equal(cost.synchronizationAttempted, false);
+  assert.equal(cost.postingCapability, false);
+  assert.equal(cost.chargeMinor, null);
+  assert.equal(cost.connectivity.estimate, '0.026200000024');
+  assert.equal(cost.byLeg.officeHandoffs.legs, 0);
+  assert.deepEqual(cost.byLeg.otherOfficeAttempts, { currency: 'USD', legs: 1, estimate: '0.02', pending: 0 });
+  assert.doesNotMatch(JSON.stringify(cost), /CA[a]{20}|AC[b]{32}|session|callKey|handoffAtMs|start_time|account_sid/);
+  data.evidence.calls.push(structuredClone(data.evidence.calls[2]));
+  data.evidence.bindings.push(structuredClone(data.evidence.bindings[0]));
+  data.evidence.calls.reverse();
+  assert.deepEqual(costs(data), cost);
+  held(data, 'binding');
+});
+
+test('unanswered attempts never supply AI usage and a missing price is never a zero', () => {
+  for (const status of ['busy', 'failed', 'no-answer', 'canceled']) {
+    const data = attempted(status);
+    const attempt = data.evidence.calls[2];
+    held(data, 'call');
+    const result = costs(data);
+    assert.equal(result.voice, undefined);
+    assert.deepEqual(result.connectivity, { legs: 5, currency: 'USD', estimate: null, pending: 1 });
+    assert.equal(result.byLeg.inbound.estimate, '0.0062');
+    assert.equal(result.byLeg.otherOfficeAttempts.pending, 1);
+    assert.equal(result.byLeg.officeHandoffs.legs, 0);
+    Object.assign(attempt, { price: '0', price_unit: 'USD' });
+    const priced = costs(data);
+    assert.equal(priced.byLeg.otherOfficeAttempts.estimate, '0');
+    assert.equal(priced.connectivity.estimate, '0.006200000024');
+    assert.equal(priced.voice, undefined);
+    held(data, 'call');
+  }
+});
+
+test('only a matching terminal attempt can be costed and it cannot substitute for a connected leg', () => {
+  for (const change of [
+    d => { d.evidence.calls[2].parent_call_sid = sid(3); },
+    d => { d.evidence.calls[2].account_sid = 'AC' + 'c'.repeat(32); },
+    d => { d.evidence.calls[2].direction = 'outbound-api'; },
+    d => { d.evidence.calls[2].start_time = null; },
+    d => { d.evidence.calls[2].start_time = utc(d.voice.sessions[0].connectedAtMs - 5000); },
+    d => { d.evidence.calls[2].start_time = utc(d.voice.sessions[0].closedAtMs + 5000); },
+    d => { d.evidence.calls[2].end_time = utc(d.voice.sessions[0].closedAtMs); },
+    d => { d.evidence.calls[2].duration = '4'; },
+    d => { d.evidence.calls[2].status = 'ringing'; },
+    d => { d.evidence.calls[2].status = 'completed'; },
+    d => { d.evidence.calls[2].price_unit = 'EUR'; },
+    d => { d.evidence.calls[2].price = '0'; },
+    d => { d.evidence.calls.push({ ...d.evidence.calls[2], status: 'busy' }); },
+    d => { d.evidence.bindings[0].transferSid = null; },
+    d => { d.evidence.bindings[1].transferSid = sid(2); },
+    d => { d.voice.sessions[0].handoffAtMs = d.voice.sessions[0].closedAtMs; },
+    d => { d.voice.sessions[0].engagementType = 'free_test'; },
+    d => { d.evidence.complete = false; },
+    d => { d.evidence.observedAtMs -= d.pin.maxAgeMs + 1; },
+    ...[0, 1].map(i => d => { Object.assign(d.evidence.calls[i], {
+      status: 'failed', end_time: null, duration: null }); }),
+  ]) {
+    const data = attempted('no-answer');
+    change(data);
+    const result = costs(data);
+    assert.equal(result.evidenceStatus, 'held');
+    assert.equal(result.connectivity, undefined);
+    assert.equal(result.byLeg, undefined);
+    assert.equal(result.voice, undefined);
+    assert.equal(result.chargeMinor, null);
+  }
+});
+
+test('one unknown office leg prevents a partial estimate without erasing a confirmed handoff', () => {
+  const data = fixture();
+  const binding = data.evidence.bindings[1];
+  binding.transferSid = sid(5);
+  const last = data.voice.sessions[1];
+  data.evidence.calls.push({ ...data.evidence.calls[2], sid: binding.transferSid, parent_call_sid: binding.parentSid,
+    status: 'busy', start_time: utc(last.connectedAtMs + 3000), end_time: null, duration: null, price: null });
+  const cost = costs(data);
+  assert.deepEqual(cost.connectivity, { legs: 6, currency: 'USD', pending: 1, estimate: null });
+  assert.equal(cost.byLeg.officeHandoffs.estimate, '0.02');
+  assert.equal(cost.byLeg.otherOfficeAttempts.pending, 1);
+  assert.equal(cost.voice, undefined);
+  held(data, 'call');
+  data.evidence.calls.push({ ...data.evidence.calls.at(-1), sid: sid(6) });
+  assert.equal(costs(data).evidenceStatus, 'held');
+});
 
 test('two calls with five carrier legs produce one aggregate AI minute, preserving sub-cent supplier costs', t => {
   const data = fixture();
