@@ -155,12 +155,24 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       hangupAt: holdUsage ? hangup.at : Math.max(hangup.at, usage.closedAtMs) });
   }
 
+  async function verifyRequest(row) {
+    check(row.operationKey === operationKey);
+    journal.requireRecords();
+    await effects.verify('request', operationKey, row.payloadDigest, row.report);
+    journal.requireRecords();
+  }
+
   // Private retirement only. Reconstruct the original sealed request from
   // existing observations without re-opening a stopped visit or exposing
   // any of its contents. A reservation alone cannot prove persistence.
-  async function confirmClosed(opensAt, signal) {
+  async function confirmClosed(opensAt, signal, requireCurrent) {
+    requireCurrent();
     const call = await carrier.original();
     const { callKey } = call;
+    // A caller veto is distinct from an operator retiring a finished call.
+    // Do not load either copy of the intake to discover it was withdrawn.
+    check(await read('stop', callKey) === null);
+    requireCurrent();
     const [binding, screen, end, receipt, bridged, terminal, final, dial, intent] = await batch([
       ...['accept', 'screen', 'ended', 'hangup', 'bridged', 'terminal', 'final', 'dial'].map(key => [key, callKey]),
       ['request', operationKey],
@@ -181,21 +193,25 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     const target = { callKey, sessionKey: session, admissionKey: dial.admission.admissionKey };
     const row = requestRecord(target, final, terminal, childEnd, hangup, intent.usage, intent.confirmedAt);
     check(row.evidenceKey === intent.evidenceKey);
-    signal.throwIfAborted();
-    await effects.verify('request', operationKey, row.payloadDigest, row.report);
+    check(await read('stop', callKey) === null);
+    requireCurrent();
+    await verifyRequest(row);
     // A signed contradiction may arrive while the request is being
     // verified, even after administrative Stop. Older ambiguous stops hold.
     check(await read('stop', callKey) === null);
+    requireCurrent();
   }
 
   async function evidence(signal, verify, expectedConfirmation) {
+    guard.current(signal);
     const call = await carrier.original();
     const { callKey, parentSid, offeredAt } = call;
     const keys = ['accept', 'ready', 'screen', 'answered', 'ended', 'hangup', 'bridged', 'final', 'terminal',
       'child', 'parent', 'notice', 'keypad', 'consent', 'dial'];
-    const [{ dial, notice, keypad, decision }, events] = await Promise.all([
-      carrier.admitted(callKey, signal), batch(keys.map(kind => [kind, callKey])),
-    ]);
+    // The admission check includes fresh approval and both Stop receipts.
+    // Starting the final intake read in parallel could expose it after revocation.
+    const { dial, notice, keypad, decision } = await carrier.admitted(callKey, signal);
+    const events = await batch(keys.map(kind => [kind, callKey]));
     const { admission, at: dialAt } = dial;
     const [binding, ready, screen, answered, ended, receipt, bridged, final, terminal, initiated] = events;
     check(binding && binding.callKey === callKey && same(events.slice(10), [guard.permit, notice, keypad, decision, dial])
@@ -330,18 +346,22 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     const { callKey, payloadDigest, report } = row;
     let created = false;
     if (insert && await claim('request', operationKey, intent, signal)) {
+      // The reservation may finish after the owner withdraws permission.
+      if (visit.mode === 'qualification') await carrier.open(callKey, signal);
       await checkSource(row, signal);
       // Independent reads can outlive the running Job that requested them.
       // Loss of that Job leaves its reservation spent for reconciliation.
       if (job) await job.running();
       await carrier.open(row.callKey, signal);
       job?.verify();
+      journal.requireRecords();
       created = await effects.commit('request', operationKey, payloadDigest, report, null, false, signal);
     }
     // A crash between reservation and insertion is a hold for reconciliation.
     // No recovering worker is entitled to repeat the original insert.
     check(same(await read('request', operationKey), intent));
-    await effects.verify('request', operationKey, payloadDigest, report);
+    if (visit.mode === 'qualification') await carrier.open(callKey, signal);
+    await verifyRequest(row);
     await carrier.open(callKey, signal);
     if (insert && job && visit.mode !== 'qualification') {
       check(!jobRequests.has(job));
@@ -364,8 +384,10 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     // Batch the immutable observations from this invocation. Reconstructing
     // the whole call serially per Mail step can consume the send deadline.
     check(inspections.has(row) && original === plan);
-    await Promise.all([checkSource(row, signal),
-      effects.verify('request', row.operationKey, row.payloadDigest, row.report)]);
+    // The tablet can ask for this comparison again after the first view.
+    // A previously inspected request carries no continuing read permission.
+    if (visit.mode === 'qualification') await carrier.open(row.callKey, signal);
+    await Promise.all([checkSource(row, signal), verifyRequest(row)]);
     // A slow request verification can outlive Stop on another instance.
     await carrier.open(row.callKey, signal);
     return true;

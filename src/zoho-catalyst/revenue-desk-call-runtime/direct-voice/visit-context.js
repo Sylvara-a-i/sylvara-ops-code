@@ -12,7 +12,7 @@ const { createIntake } = require('./intake');
 
 function context(options, visit) {
   const { effects, keySecret, timeoutMs, now } = options;
-  const journal = createJournal({ effects, keySecret, release: visit.release });
+  const journal = createJournal({ effects, keySecret, release: visit.release, visit, now });
   const guard = createVisitGuard({ ...options, visit, journal });
   const carrier = createCarrier({ ...options, visit, journal, guard });
   const intake = createIntake({ ...options, visit, journal, guard, carrier });

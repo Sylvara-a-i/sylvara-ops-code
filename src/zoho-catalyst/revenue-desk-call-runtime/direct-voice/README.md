@@ -184,6 +184,28 @@ methods, the Catalyst control receiver and the original worker references.
 If a step fails, withhold the call, isolate the affected release and reconcile
 the recorded selection. Never reset a consumed worker or reissue its effects.
 
+### Phone-only request access
+
+The qualification has two sensitive copies in the effect store. Include
+the final intake event, the confirmed request, and all linked operational
+events in the approved disposal process. Keep the separate
+[review copy](openai-session.md#reviewed-text-for-a-fictional-qualification)
+on its own shorter schedule. Confirm application access, actual removal
+and backup handling independently before enabling storage. A missing row
+or a denied read cannot prove erasure.
+
+From the runtime root, run `node --test direct-voice/demo-line.test.js`.
+With fictional records revoke approval before Analytics and again before a
+tablet recheck. Neither should fetch the final intake or request. Confirm
+the original veto also blocks line reuse. Try a cold replacement immediately
+before the original record deadline and at the deadline. A new visit cannot
+extend the old window. When access expires during a read, keep the successor
+on hold and preserve the spent keys. The operator can still revoke the line.
+
+On an unexpected read, stop the qualification and isolate both workers.
+Verify disconnection separately. Keep the storage deadlines in force when
+restoring an earlier build. Never restore expired data to resume a visit.
+
 ## Single-release Live server
 
 The [standalone Node entry](live-server.js) is for one separately authorized
