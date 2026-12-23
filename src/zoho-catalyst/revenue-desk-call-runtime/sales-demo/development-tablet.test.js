@@ -270,7 +270,8 @@ test('the five test schedules and office preferences stay on the private discuss
     '<form method="post" action="/server/demo_direct_operator/lead-continue"><input type="hidden" name="proof" value="form-one">\n'
       + '          <button type="submit">Continue to Free-Test Request</button></form>');
   assert.ok(html.indexOf('Stop visit') < html.indexOf('Plan the free test'));
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(row => row[1]);
+  assert.equal(html.match(/<script\b/gi)?.length, 2);
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script\s*>/gi)].map(row => row[1]);
   assert.equal(scripts.length, 2);
   const hash = createHash('sha256').update(scripts[1]).digest('base64');
   assert.ok(tabletHeaders['Content-Security-Policy'].includes("'sha256-" + hash + "'"));
