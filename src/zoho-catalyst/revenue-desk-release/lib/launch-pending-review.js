@@ -6,6 +6,7 @@ const { createMonthlyUsageLedger, invoiceDocumentKeys } = require('../../crm-bil
 const { evidenceKey, timestamp } = require('../../crm-billing-orchestrator/tools/billing-review-scope');
 const { disabled, exact, records, requireEvidence: check, Hold } = require('./carrier-evidence');
 const { createLaunchAgreementReview } = require('./launch-agreement');
+const { compareMonthlyCalls } = require('./managed-office-review');
 
 const manual = { ...disabled, automaticBilling: false, paidExecutionEligible: false, providerApproval: 'unverified',
   invoiceReview: 'pending', resubmit: false, deliveryAttempted: false };
@@ -158,11 +159,32 @@ function createLaunchPendingReview(options) {
         closedUsageMinor: voice.overageMinor, closedBasePlusUsageMinor: month.monthlyVoice.basePlusVoiceMinor,
         pendingSubtotalMinor: pending.subtotalMinor, adjustmentPreviewMinor: deltaMinor,
         usagePreviewRevision: month.previewRevision, comparisonRevision });
-      return { reviewed, before, pinned, end, documents };
+      return { reviewed, before, pinned, end, documents, durationMs: month.monthlyVoice.durationMs };
     } catch (error) { return { reviewed: held(error instanceof Hold ? error.message : 'evidence_unavailable') }; }
   }
 
   const compare = input => inspect(input).reviewed;
+
+  // Compare the closed service period, never the following invoice's
+  // base month. The office receives no prices or billing identifiers.
+  async function withOffice(input, report) {
+    const { reviewed, pinned, before, end, durationMs } = inspect(input);
+    if (!pinned) return reviewed;
+    try {
+      const joined = await compareMonthlyCalls(report, pinned.closed);
+      const agreement = terms.reviewInstallation(pinned.closed, joined.setup);
+      check(agreement.status === 'verified' && agreement.agreementRef === pinned.pending.agreementRef
+        && joined.connectedAiMs === durationMs, 'office_usage_unverified');
+      // An independent office read can outlive either permission, an
+      // allowance correction or the document snapshot used for pricing.
+      const at = now();
+      check(timestamp(at) && at >= end && at >= report.summary.asOf && at < joined.until
+        && at - pinned.closed.observedAtMs < maxAgeMs && at < reviewed.pendingBasePeriod.endMs
+        && !db.isTransaction && same(input, pinned) && same(before, version.get()), 'evidence_changed');
+      return Object.freeze({ ...reviewed, officeRevision: report.revision,
+        connectedCalls: joined.connectedCalls, connectedAiMs: joined.connectedAiMs });
+    } catch (error) { return held(error instanceof Hold ? error.message : 'office_usage_unverified'); }
+  }
 
   // A separate local receipt binds identity, never the price or entitlement.
   // Valid corrections can change the comparison revision on that same invoice.
@@ -189,7 +211,7 @@ function createLaunchPendingReview(options) {
     } catch (error) { return held(error instanceof Hold ? error.message : 'receipt_unavailable'); }
     finally { if (locked && db.isTransaction) db.exec('ROLLBACK'); }
   }
-  return Object.freeze(Object.assign(compare, { recordDocuments }));
+  return Object.freeze(Object.assign(compare, { withOffice, recordDocuments }));
 }
 
 module.exports = { createLaunchPendingReview };

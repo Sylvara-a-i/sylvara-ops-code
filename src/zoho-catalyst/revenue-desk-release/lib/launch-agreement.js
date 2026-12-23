@@ -353,6 +353,13 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
         && saved.closeout_ref === closeout && saved.verified_ms === verified))
       && (!detailed || (saved.accepted_terms === accepted && saved.paid_acceptance === key(paid))),
       'agreement_unverified');
+    if (!accepting && setup !== undefined) {
+      // Compare the original setup without accepting it again. Historical
+      // receipts without an independent pairing cannot establish this link.
+      check(entryBound && exact(setup, ['lineRef', 'pairRef']) && evidenceKey(setup.lineRef)
+        && evidenceKey(setup.pairRef) && saved.line === key(setup.lineRef) && saved.pair === key(setup.pairRef),
+      'installation_unverified');
+    }
     return Object.freeze({ ...offline, status: 'verified', agreementRef: saved.agreement,
       period: Object.freeze({ ...period }), initial, ...(accepting ? { duplicate: Boolean(prior) } : {}),
       setupMinor: initial ? saved.amount : 0, baseMinor: terms.baseChargeMinor, includedVoiceMinutes: terms.includedVoiceMinutes,
@@ -376,6 +383,7 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
     }
   }
   return Object.freeze({ accept: (batch, acceptance, setup) => run(batch, true, acceptance, setup),
+    reviewInstallation: (batch, setup) => run(batch, false, null, setup ?? null),
     review: batch => run(batch, false) });
 }
 

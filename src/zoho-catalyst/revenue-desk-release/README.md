@@ -522,6 +522,29 @@ the first agreement and its next period. Do not edit history or issue a
 new reference to get past a mismatch. This exercise cannot establish
 whether an actual review took place or activate paid service.
 
+**Compare the owner report with closed usage.** Run
+`node --test test/launch-monthly-calls.test.js` in this directory. Once
+the synthetic ledger has the complete month, use
+[`compare.withOffice(input, report)`](lib/launch-pending-review.js) on the
+same pending comparison with SQLite writes disabled. Match the installed
+line and calendar pairing to the original paid setup. Require the exact
+location, configuration, activation and **closed usage period**. The
+following base charge belongs to a different period.
+
+This optional comparison supports office records spanning the carrier's
+complete call, keyed by the same opaque call reference. Check every
+connection and both endpoints, including repeats and flagged calls.
+The ledger uses only the verified AI interval after notice and consent.
+The greeting and any human conversation after handoff stay outside that
+meter. Resolve an unknown clock or a call crossing the period separately.
+Do not trim calls or move the report boundary to obtain a match.
+
+Try exchanging two call identities while keeping the totals fixed.
+Change the pending document during the office read. Both comparisons
+must stop. Reconcile the originals before a new review. Keep a valid
+operational report available for its own agreed window. An office match
+cannot clear a late adjustment, post usage, confirm payment or send a report.
+
 [Invoice review](lib/noncharging-invoice-review.js) compares normalized
 synthetic evidence for one settled, recurring voice month in Development
 and Billing TEST. A match leaves invoice review pending. There are no

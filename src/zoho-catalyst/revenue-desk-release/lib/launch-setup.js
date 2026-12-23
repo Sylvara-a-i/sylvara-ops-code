@@ -225,4 +225,6 @@ function setupApproval(assessment) {
 }
 
 module.exports = { createLaunchSetup, currentSetupExpiry, setupApproval, isVerifiedSetup: value => versions.has(value),
+  // The independently installed pairing survives an office-only preset.
+  installedPairingId: value => versions.get(value)?.installed.pairingId ?? null,
   isCurrentSetup: async value => (await currentSetupExpiry(value)) !== null };
