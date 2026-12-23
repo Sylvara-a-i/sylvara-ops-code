@@ -95,6 +95,25 @@ cached reads, total writes and the write counts by lifetime. A missing
 category is unknown. A contradictory cache breakdown leaves the base
 totals available for investigation without discarding the service request.
 
+Count [announced work](https://developers.openai.com/api/docs/guides/live-delegation#handle-responses-delegation)
+as pending immediately. Match the outer delegation and any announced response
+ID before accepting a tool. When a tool result actually requests a
+continuation, require the next distinct response on that delegation.
+Check that association against the provider before any release. The
+preceding completion alone cannot confirm the continuation ran.
+Until the work completes, withhold keypad confirmation and
+settlement. A held terminal may retain the subtotal from completed responses.
+With no observed subtotal its token count is unknown. Neither case establishes
+a complete cost. Never replay work to recover missing usage.
+
+Before a private run, verify both hosts use the same reviewed revision.
+An older worker must fail admission. Check an interrupted delegation after a
+correction, then inspect the original terminal through the independent reader.
+Expect a hold with no request release, review copy or notification. Separately
+verify one matching completed response and an unchanged count after replay.
+On mismatch suspend the visit, reconcile both legs and restore both builds
+together while the line remains disabled. Do not replace historical receipts.
+
 Match the approved backend model, service tier and actual rates to the
 supplier statement. Check the [context pricing rule](https://developers.openai.com/api/docs/pricing)
 per response. A session total above the short-context threshold does

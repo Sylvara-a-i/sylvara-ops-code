@@ -58,6 +58,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   const events = new Map();
   const calls = new Set();
   const responses = new Map();
+  const delegations = new Set();
   const seenResponses = new Set();
   let backend;
   let session;
@@ -178,23 +179,46 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     return guarded('reply', async () => check(await socket.send(JSON.stringify(frame)) !== false), [intake.signal]);
   }
 
+  // Live announces delegated work before its nested response starts. Count
+  // that gap as pending for the handset and close, but permit no tools yet.
+  function announce(work) {
+    const delegation = token(work.id);
+    check(work.target === 'responses' && (work.type === undefined || work.type === 'delegation')
+      && !delegations.has(delegation) && responses.size < 16);
+    const id = work.response_id;
+    if (id !== undefined) {
+      check(!seenResponses.has(token(id)));
+      seenResponses.add(id);
+    }
+    delegations.add(delegation);
+    responses.set(delegation, { id, started: false });
+    return 'pending';
+  }
+
   async function respond(frame) {
     const { event, event_id: eventId } = frame;
     const delegation = token(frame.delegation_id);
     const pending = responses.get(delegation);
     if (event.type === 'response.created') {
       const id = token(event.response.id);
-      check(!pending && !seenResponses.has(id) && responses.size < 16);
+      // A continuation can start another response on the same delegation.
+      // Only the original reservation may consume a preannounced ID.
+      check(!pending?.started && (pending || responses.size < 16));
+      check(pending?.id === undefined ? !seenResponses.has(id) : pending.id === id);
+      delegations.add(delegation);
       seenResponses.add(id);
-      responses.set(delegation, { id, called: false });
+      responses.set(delegation, { id, started: true, called: false });
       return 'pending';
     }
-    check(pending);
+    check(pending?.started);
     if (event.type === 'response.completed') {
       const { id, status, usage } = event.response;
       check(id === pending.id && status === 'completed');
       backend = addResponse(backend, usage);
-      responses.delete(delegation);
+      // A continuation requested during a tool call waits for this response
+      // to end. The original completion cannot settle that second request.
+      if (pending.continuation) responses.set(delegation, { started: false });
+      else responses.delete(delegation);
       return 'completed';
     }
     check(!['error', 'response.incomplete', 'response.failed', 'response.cancelled'].includes(event.type));
@@ -218,8 +242,8 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
         type: 'function_call_output', call_id: callId, output: '{"status":"received"}',
       } });
       if (delivery !== 'ended') {
-        await reply({ type: 'response.create' });
-        if (handset && args.revision === 2 && !args.terminal) awaitingKey = true;
+        pending.continuation = await reply({ type: 'response.create' }) !== 'ended';
+        if (pending.continuation && handset && args.revision === 2 && !args.terminal) awaitingKey = true;
       }
       return 'received';
     } catch {
@@ -244,7 +268,8 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     capture?.discard();
     const saved = await guarded('terminal', signal => onTerminal({
       sessionId, eventId: frame.event_id, reason, usageSeconds: final, verified,
-      backendTokens: backend ?? Object.freeze({ inputTokens: 0, outputTokens: 0 }), signal,
+      // On hold, retain any observed subtotal. No observation is unknown.
+      backendTokens: backend ?? (verified ? Object.freeze({ inputTokens: 0, outputTokens: 0 }) : null), signal,
     }));
     check(saved === true && verified);
     phase = 'closed';
@@ -286,8 +311,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       case 'response.event':
         return respond(frame);
       case 'session.delegation.created':
-        check(frame.delegation?.target === 'responses');
-        return 'pending';
+        return announce(frame.delegation);
       default:
         // Includes asynchronous Responses validation errors, unrequested
         // changes, safety failures and unsupported event versions.

@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { setTimeout: pause } = require('node:timers/promises');
-const { createHash } = require('node:crypto');
+const { createHash, createHmac } = require('node:crypto');
 const test = require('node:test');
 const { createDirectHost, createVisitReconciler, createDirectTerminalJob, createVisitDelivery } = require('./index');
 const { createLiveHost } = require('./live-host');
@@ -190,6 +190,12 @@ test('the independent authority requires SRTP on the original event and the matc
   const unbound = createHash('sha256').update(JSON.stringify(
     ['srtp', project, expiresAt, maxCallSeconds, configuration(policy)])).digest('hex');
   assert.equal(await submit(f.incoming(), unbound), 'held');
+  // The prior worker could close while a delegation had no usage yet.
+  const previous = createHmac('sha256', Buffer.from(settings.link.credential, 'hex'))
+    .update('direct-voice/live-policy/2\0')
+    .update(JSON.stringify([settings.release, settings.link.url, 'srtp', project, expiresAt,
+      maxCallSeconds, configuration(policy)])).digest('hex');
+  assert.equal(await submit(f.incoming(), previous), 'held');
   for (const changed of [{ release: 'f'.repeat(64) }, { link: { ...settings.link, credential: '6'.repeat(64) } },
     { link: { ...settings.link, url: 'https://authority.example.invalid/replacement' } }]) {
     assert.equal(await submit(f.incoming(), policyDigest({ ...settings, ...changed })), 'held');
@@ -208,6 +214,37 @@ function workerRecord(f, instance) {
   const owner = journal.seal('live-worker', release, session, instance);
   return { journal, callKey, owner };
 }
+
+test('a close with an unanswered delegation holds settlement and delivery across restarts', async t => {
+  for (const corrected of [false, true]) {
+    const { f, state, actions, render, authority, incoming, dial, screen, finishCarrier } = split();
+    await dial();
+    const live = render();
+    t.after(() => live.shutdown());
+    assert.equal((await incoming(live)).status, 204);
+    await screen();
+    if (corrected) {
+      state.at = NOW + 15000;
+      assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+      state.at = NOW + 22000;
+      assert.equal(await f.tool(2, true), 'received');
+    }
+    assert.equal(await f.send('session.delegation.created', { delegation: {
+      type: 'delegation', id: 'unfinished', target: 'responses', response_id: 'pending',
+    } }), 'pending');
+    state.at = NOW + 32000;
+    assert.equal(await f.close(), 'hold');
+    await finishCarrier();
+    const { journal, callKey } = workerRecord(f, actions[0].payload.instance);
+    const receipt = await journal.read('terminal', callKey);
+    assert.equal(receipt.verified, false);
+    assert.equal(receipt.supplierSeconds, 20);
+    assert.deepEqual(receipt.backendTokens, corrected ? { inputTokens: 28, outputTokens: 12 } : null);
+    assert.equal(await authority().settle(), 'held');
+    await createVisitReconciler(authority(), f.sender())();
+    assert.equal(f.count('request') + state.messages.length, 0);
+  }
+});
 
 test('a worker observation checks withdrawal after its read and cannot close on another session', async () => {
   const { f, dial, run, settings, state } = split();

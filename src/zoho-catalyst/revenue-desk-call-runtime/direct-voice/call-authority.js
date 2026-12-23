@@ -19,7 +19,8 @@ function signedPacket(payload, webhookSecret, nowMs) {
 
 function terminalEvidence(data) {
   const { reason, usageSeconds, verified, backendTokens } = data;
-  verifyBackendTokens(backendTokens);
+  if (backendTokens === null) check(verified === false);
+  else verifyBackendTokens(backendTokens);
   check(['remote_hangup', 'close_requested', 'expired', 'content', 'connection_lost', 'unknown'].includes(reason)
     && typeof verified === 'boolean'
     && (usageSeconds === null || (Number.isSafeInteger(usageSeconds) && usageSeconds >= 0))

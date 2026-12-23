@@ -192,15 +192,74 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
     type: 'function_call_output', call_id: 'first', output: '{"status":"received"}' } }, { type: 'response.create' }]);
   await f.response('response.completed', { response: { id: 'resp_synthetic', status: 'completed',
     usage: { input_tokens: 100, output_tokens: 17, total_tokens: 117 } } });
+  assert.equal(await f.response('response.created', { response: { id: 'continued' } }), 'pending');
+  assert.equal(await f.response('response.completed', { response: { id: 'continued', status: 'completed',
+    usage: { input_tokens: 8, output_tokens: 2, total_tokens: 10 } } }), 'completed');
   const final = f.close();
   assert.deepEqual(await Promise.all([final, f.disconnect()]), ['closed', 'closed']);
   assert.equal(f.terminals.length, 1);
   assert.equal(f.terminals[0].verified, true);
   assert.equal(f.terminals[0].usageSeconds, 60);
-  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 100, outputTokens: 17 });
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 108, outputTokens: 19 });
   assert.equal(JSON.stringify(f.terminals).includes('discard'), false);
   assert.equal(f.requests.length, 1);
   assert.equal(f.closes(), 1);
+});
+
+test('another completion cannot settle a requested continuation whose first frame never arrived', async () => {
+  const f = fixture();
+  await f.start();
+  const completed = id => ({ id, status: 'completed', usage: { input_tokens: 4, output_tokens: 1, total_tokens: 5 } });
+  await f.response('response.created', { response: { id: 'initial' } });
+  assert.equal(await f.call(), 'received');
+  assert.equal(f.sent.at(-1).type, 'response.create');
+  assert.equal(await f.response('response.completed', { response: completed('initial') }), 'completed');
+  for (const type of ['response.created', 'response.completed']) {
+    await f.send('response.event', { delegation_id: 'unrelated', event: { type, response: completed('other') } });
+  }
+  assert.equal(await f.close(), 'hold');
+  assert.equal(f.terminals[0].verified, false);
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 8, outputTokens: 2 });
+  assert.equal(f.sent.length, 2);
+});
+
+test('announced work requires its own response before a normal close, including after a replay', async () => {
+  for (const announceId of [true, false]) {
+    const f = fixture();
+    await f.start();
+    const delegation = { type: 'delegation', id: 'task', target: 'responses' };
+    if (announceId) delegation.response_id = 'first';
+    const event = JSON.stringify({ event_id: 'announce', type: 'session.delegation.created', delegation });
+    assert.equal(await f.receive(event), 'pending');
+    for (const id of ['first', 'continuation']) {
+      assert.equal(await f.response('response.created', { response: { id } }), 'pending');
+      assert.equal(await f.response('response.completed', { response: { id, status: 'completed',
+        usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } }), 'completed');
+      assert.equal(await f.receive(event), 'replay');
+    }
+    assert.equal(await f.close(), 'closed');
+    assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 10, outputTokens: 4 });
+  }
+});
+
+test('a delegation cannot substitute for a started response or claim another response', async () => {
+  const delegation = { id: 'task', target: 'responses', response_id: 'reserved' };
+  for (const conflict of [
+    f => f.call(),
+    f => f.response('response.completed', { response: { id: 'reserved', status: 'completed',
+      usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 } } }),
+    f => f.response('response.created', { response: { id: 'different' } }),
+    f => f.send('response.event', { delegation_id: 'other',
+      event: { type: 'response.created', response: { id: 'reserved' } } }),
+    f => f.send('session.delegation.created', { delegation: { ...delegation, id: 'other' } }),
+    f => f.send('session.delegation.created', { delegation: { ...delegation, response_id: 'different' } }),
+  ]) {
+    const f = fixture();
+    await f.start();
+    assert.equal(await f.send('session.delegation.created', { delegation }), 'pending');
+    assert.equal(await conflict(f), 'hold');
+    assert.equal(f.tools.length + f.sent.length, 0);
+  }
 });
 
 test('completed responses retain disjoint cache totals once without changing the voice interval', async () => {
