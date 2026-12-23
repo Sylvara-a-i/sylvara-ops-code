@@ -222,6 +222,23 @@ type and raw body to `control.submit` on the same authenticated record.
 Show the returned message in the record's status region. Redirect to a
 fresh read after success to avoid resubmitting the form on reload.
 
+At a staffed Launch check, use the same snapshot to call
+`reviewOfficeShift(plan, snapshot)` and `control.render(snapshot, shift)`
+on the selected request. The existing form flags an unclaimed, overdue or
+unassigned request for its authorized backup. Refresh the shift and the
+record together when a deadline passes, the setup changes or someone
+takes responsibility. A stale or mismatched shift leaves the control
+unavailable. Follow the approved manual escalation path if no one takes
+the request. This prompt cannot prove a message arrived or a person saw it.
+
+Run `node --test test/office-control.test.js` with fictional data. Check the
+owner and backup forms at the assignment deadline, then claim once from
+the backup form. Read the actor and time from the office history. The old
+owner form must leave that claim intact. Repeat with an earlier agreed
+check and verify that an on-time reminder does not say the task is late.
+To remove the reminder, return to the ordinary record view and keep the
+staffed check in place.
+
 Require a single conditional append that checks the office grant, period
 revision, predecessor, applicable review and exclusive deadline together.
 If the host cannot enforce these conditions, keep actions disabled.
