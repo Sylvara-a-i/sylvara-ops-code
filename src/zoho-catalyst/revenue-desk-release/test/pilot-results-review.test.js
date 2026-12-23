@@ -112,16 +112,16 @@ test('a paid owner review separates verified AI and office bookings, unclaimed w
 
 test('a technically verified appointment without the installed release cannot credit this location', async t => {
   const { appointmentFixture } = require('./helpers/launch-appointment');
-  const { createLaunchAppointment, isVerifiedBooking } = require('../lib/launch-appointment');
+  const { createPairingExercise, isVerifiedBooking } = require('../lib/launch-appointment');
   const { a, f, saved, subject, reader, join } = await bookedOffice(t);
-  const replay = await createLaunchAppointment(a.config).reconcile(a.request);
+  const replay = await createPairingExercise(a.config).reconcile(a.request);
   assert.equal(isVerifiedBooking(replay), false);
   await assert.rejects(join(() => replay).snapshot(), /Office evidence/);
   // Even a valid standalone pair with the same identifiers lacks this
   // installation's independently checked location and routing approval.
   const separate = appointmentFixture({ ...a.config, ...a.request, intent: subject.intent, issueRef: subject.issueRef });
   t.after(separate.close);
-  const unbound = createLaunchAppointment(separate.config);
+  const unbound = createPairingExercise(separate.config);
   const receipt = await unbound.select(separate.selection(await unbound.offer(separate.request)));
   assert.ok(isVerifiedBooking(receipt));
   assert.equal(receipt.operationKey, saved.operationKey);

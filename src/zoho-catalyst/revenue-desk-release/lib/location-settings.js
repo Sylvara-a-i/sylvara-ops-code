@@ -44,8 +44,9 @@ function list(value, max) {
 function choice(input) {
   const managed = Object.hasOwn(input, 'backupMinutes');
   fields(input, ['hours', 'area', 'services', 'newCaller', 'existingCaller', 'callbackFallback',
-    ...(managed ? ['backupMinutes'] : [])]);
-  if (managed) requireValue(Number.isSafeInteger(input.backupMinutes) && input.backupMinutes >= 1
+    ...(managed ? ['backupMinutes', 'allowRoutineBooking'] : [])]);
+  if (managed) requireValue(typeof input.allowRoutineBooking === 'boolean'
+    && Number.isSafeInteger(input.backupMinutes) && input.backupMinutes >= 1
     && input.backupMinutes <= 1440);
   const { newCaller, existingCaller, callbackFallback } = input;
   requireValue(steps.includes(newCaller) && steps.includes(existingCaller)
@@ -56,7 +57,7 @@ function choice(input) {
   requireValue(services.every((service, i) => service === requested[i]));
   return Object.freeze({ hours: line(input.hours), area: line(input.area),
     services: Object.freeze(services.map(line)), newCaller, existingCaller, callbackFallback,
-    ...(managed ? { backupMinutes: input.backupMinutes } : {}) });
+    ...(managed ? { backupMinutes: input.backupMinutes, allowRoutineBooking: input.allowRoutineBooking } : {}) });
 }
 
 // Each option is a complete reviewed combination. An editor cannot splice one

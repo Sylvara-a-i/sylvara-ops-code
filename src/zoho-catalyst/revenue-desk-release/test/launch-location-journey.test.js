@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createLaunchAppointment } = require('../lib/launch-appointment');
+const { createLaunchAppointment, createPairingExercise } = require('../lib/launch-appointment');
 const { createOfficeFollowThrough } = require('../lib/office-follow-through');
 const { summarizeOffice } = require('../lib/pilot-results-review');
 const { appointmentFixture, appointmentDatabase } = require('./helpers/launch-appointment');
@@ -190,6 +190,41 @@ test('a superseded or expired location is held before any allocation or calendar
       assert.equal(pair.calls.reserve, 1);
     }
   }
+});
+
+test('a released office-only preset withdraws an open offer while callbacks and another shop continue', async t => {
+  const shop = await location(t, 'first-company', 'direct_paid', 'service');
+  const other = await location(t, 'other-company', 'reviewed_free_test', 'estimate');
+  const { pair, site, flow, office } = shop;
+  const offer = await flow.offer(pair.request);
+  const choice = pair.selection(offer);
+  const next = await site.choose(2);
+  assert.equal(next.view.message, 'saved');
+  assert.equal(await site.verify(), null);
+  assert.equal((await flow.offer(pair.request)).outcome, 'offered');
+  site.accept();
+  const held = await site.verify();
+  assert.equal(held.appointments, null);
+  assert.throws(() => createLaunchAppointment(pair.config));
+  assert.throws(() => createLaunchAppointment({ ...pair.config, setup: undefined }));
+  assert.throws(() => createLaunchAppointment({ ...pair.config, setup: null }));
+  assert.throws(() => createPairingExercise({ ...pair.config, setup: held }));
+  assert.throws(() => createLaunchAppointment({ ...pair.config,
+    policyVersion: held.revision.ruleVersion, setup: held }));
+  assert.notEqual((await flow.select(choice)).outcome, 'booked');
+  assert.deepEqual(pair.calls, { insertClaim: 0, reserve: 0, saveJob: 0 });
+  assert.equal(pair.visit(), null);
+  assert.equal(pair.job().data.status, 'open');
+  office.source.scheduleRef = held.coverage.routeRef;
+  assert.equal((await office.snapshot()).callbacks[0].nextStep, 'office_callback');
+  assert.equal((await other.flow.offer(other.pair.request)).outcome, 'offered');
+  await site.choose(0);
+  site.accept();
+  const restored = await site.verify();
+  assert.ok(restored.appointments);
+  assert.notEqual(restored.revision.ruleVersion, shop.setup.revision.ruleVersion);
+  assert.notEqual((await flow.select(choice)).outcome, 'booked');
+  assert.deepEqual(pair.calls, { insertClaim: 0, reserve: 0, saveJob: 0 });
 });
 
 test('an unverified CRM save reaches the office once, without a promised time or second create', async t => {

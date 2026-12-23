@@ -35,8 +35,19 @@ function isInstalledBooking(value, source) {
  * The unique claim also assigns unresolved work to the office until both
  * authoritative records match. No external adapters are installed here.
  */
-function createLaunchAppointment({ binding: supplied, policy, adapter, keySecret, setup, paidOwner,
-  timeoutMs = 5000, now = Date.now, ...settings } = {}) {
+function createLaunchAppointment(options) {
+  return appointmentWorkflow(options, 'location');
+}
+
+// Explicit, isolated qualification with fictional adapters only. Never infer
+// this mode from a missing location or an office-only release.
+function createPairingExercise(options) {
+  return appointmentWorkflow(options, 'isolated_pairing');
+}
+
+function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, setup, paidOwner,
+  timeoutMs = 5000, now = Date.now, ...settings } = {}, purpose) {
+  check(purpose === 'isolated_pairing' ? setup === undefined : isVerifiedSetup(setup) && setup.appointments);
   const binding = snapshotBinding(snapshot(supplied));
   const scope = snapshot({ ...settings, binding });
   const owner = snapshot(paidOwner);
@@ -56,7 +67,7 @@ function createLaunchAppointment({ binding: supplied, policy, adapter, keySecret
   // Development journey additionally pins the effective location and cannot
   // reuse the shop's earlier release or replace its calendar or staff.
   if (setup !== undefined) {
-    check(isVerifiedSetup(setup) && setup.activationReference === scope.activationReference
+    check(setup.activationReference === scope.activationReference
       && same(setup.appointments, { binding, locationId, ownerId, backupOwnerId, pairingId,
         integrationVersion: scope.integrationVersion, policyVersion: scope.policyVersion, policy: calendar.policy }));
   }
@@ -367,4 +378,4 @@ function createLaunchAppointment({ binding: supplied, policy, adapter, keySecret
     reconcile: input => execute('reconcile', input) });
 }
 
-module.exports = { createLaunchAppointment, isVerifiedBooking, isInstalledBooking };
+module.exports = { createLaunchAppointment, createPairingExercise, isVerifiedBooking, isInstalledBooking };

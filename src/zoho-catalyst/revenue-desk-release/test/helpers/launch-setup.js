@@ -14,14 +14,14 @@ function locationFixture({ companyId = 'fixture-company', locationId = 'fixture-
   const calendar = pair.config.policy;
   pair.close();
   const regular = { coverageMode: 'AfterHoursOnly', ringSeconds: 0, newCaller: 'callback',
-    existingCaller: 'warm_transfer', callbackFallback: true, backupMinutes: 45 };
+    existingCaller: 'warm_transfer', callbackFallback: true, backupMinutes: 45, allowRoutineBooking: true };
   const site = { templateVersion: 'plumbing-one', name: 'Example Plumbing', office: 'Dispatch team',
     serviceArea: 'North', binding, locationId, ownerId: 'dispatcher', backupOwnerId: 'supervisor',
     mainRef: line('business'), numberRef: line('forwarding'), businessHours: route.businessHours,
     customHours: null, transferHours: route.businessHours, calendar,
     pairingId: 'fixture-pair', integrationVersion: 'pair-v1', reportDestinationId: 'reports-' + companyId,
     urgentPolicyId: 'route-to-staff', excludedServices: ['fixtures'], dueMinutes: 60,
-    presets: [regular, { ...regular, backupMinutes: 10 }] };
+    presets: [regular, { ...regular, backupMinutes: 10 }, { ...regular, allowRoutineBooking: false }] };
   const setup = createLaunchSetup(site);
   const actor = 'd'.repeat(64);
   const token = 'e'.repeat(64);

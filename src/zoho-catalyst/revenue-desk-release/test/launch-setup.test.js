@@ -27,6 +27,16 @@ test('a draft, a customer decision and an active configuration are separate fact
   assert.equal(await isCurrentSetup({ ...current }), false);
   const { formToken, view } = await f.editor.open();
   const html = renderLocationView(view, formToken);
+  assert.match(html, /Draft settings/);
+  assert.match(html, /New caller handoff/);
+  assert.match(html, /Existing caller handoff/);
+  assert.match(html, /Routine visits/);
+  assert.match(html, /Confirm only after the calendar and job record agree/);
+  assert.match(html, /Office schedules all visits/);
+  assert.doesNotMatch(html, /name="allowRoutineBooking"/);
+  const incomplete = structuredClone(view);
+  delete incomplete.options[2].allowRoutineBooking;
+  assert.throws(() => renderLocationView(incomplete, formToken));
   assert.match(html, /Flag for backup after 45 minutes/);
   assert.match(html, /Flag for backup after 10 minutes/);
   assert.ok(!html.includes(f.site.reportDestinationId) && !html.includes(f.site.pairingId));
@@ -101,6 +111,7 @@ test('bad service area, operating policy, staffing or isolation cannot enter the
     x => { x.excludedServices.push('Drain'); }, x => { x.calendar.postalCodes = []; },
     x => { x.calendar.timeZone = 'America/Denver'; }, x => { x.transferHours.timeZone = 'America/Denver'; },
     x => { x.presets[0].backupMinutes = 0; }, x => { x.presets[0].backupMinutes = x.dueMinutes + 1; },
+    x => { delete x.presets[0].allowRoutineBooking; }, x => { x.presets[0].allowRoutineBooking = 'false'; },
     x => { x.binding.profile = 'free_test'; }, x => { x.extra = 'unverified'; },
   ]) {
     const changed = structuredClone(site);

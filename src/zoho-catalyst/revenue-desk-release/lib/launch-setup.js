@@ -50,12 +50,13 @@ function compile(source) {
     coverageMode: preset.coverageMode, ringSeconds: preset.ringSeconds, ruleVersion });
   const options = presets.map(preset => {
     requireValid(exact(preset, ['coverageMode', 'ringSeconds', 'newCaller', 'existingCaller',
-      'callbackFallback', 'backupMinutes']) && preset.backupMinutes <= site.dueMinutes);
+      'callbackFallback', 'backupMinutes', 'allowRoutineBooking']) && preset.backupMinutes <= site.dueMinutes);
     const route = coverage(preset, site.templateVersion);
     const delay = route.ringSeconds ? ' after ' + route.ringSeconds + ' seconds' : '';
     return { hours: labels[route.coverageMode] + delay, area: site.serviceArea, services,
       newCaller: preset.newCaller, existingCaller: preset.existingCaller,
-      callbackFallback: preset.callbackFallback, backupMinutes: preset.backupMinutes };
+      callbackFallback: preset.callbackFallback, backupMinutes: preset.backupMinutes,
+      allowRoutineBooking: preset.allowRoutineBooking };
   });
   // The exact calendar, business facts, owners and other non-editor inputs
   // are part of the existing location catalog. Changing any invalidates the
@@ -85,8 +86,11 @@ function createLaunchSetup(input) {
     const transfer = [selected.newCaller, selected.existingCaller].includes('warm_transfer');
     return Object.freeze({ scope, revision, coverage: coverage(selected, ruleVersion),
       ownerId, backupOwnerId, dueMinutes, backupMinutes: selected.backupMinutes, reportDestinationId, urgentPolicyId,
-      appointments: Object.freeze({ binding, locationId, ownerId, backupOwnerId, pairingId, integrationVersion,
-        policyVersion: ruleVersion, policy: calendar }),
+      // A reviewed calendar identifies the pairing. The selected preset
+      // separately controls whether this location can offer routine visits.
+      appointments: selected.allowRoutineBooking ? Object.freeze({ binding, locationId,
+        ownerId, backupOwnerId, pairingId, integrationVersion,
+        policyVersion: ruleVersion, policy: calendar }) : null,
       transfer: transfer ? Object.freeze({ binding, locationId, ruleVersion, transferHours,
         newCaller: selected.newCaller, existingCaller: selected.existingCaller }) : null,
       status: 'draft', runtimeAuthority: false });

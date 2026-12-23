@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createLaunchAppointment, isVerifiedBooking, isInstalledBooking } = require('../lib/launch-appointment');
+const { createLaunchAppointment, createPairingExercise, isVerifiedBooking, isInstalledBooking } = require('../lib/launch-appointment');
 const { appointmentFixture, appointmentDatabase: database } = require('./helpers/launch-appointment');
 
 function setup(t, options) {
@@ -11,7 +11,7 @@ function setup(t, options) {
   return f;
 }
 
-async function select(f, workflow = createLaunchAppointment(f.config)) {
+async function select(f, workflow = createPairingExercise(f.config)) {
   const offer = await workflow.offer(f.request);
   assert.equal(offer.outcome, 'offered', offer.reason);
   return workflow.select(f.selection(offer));
@@ -33,7 +33,7 @@ for (const origin of ['direct_paid', 'reviewed_free_test']) {
   for (const intent of ['service', 'estimate']) {
     test(origin + ' Thursday request verifies one Friday ' + intent + ' visit and its exact CRM job', async t => {
       const f = setup(t, { origin, intent });
-      const workflow = createLaunchAppointment(f.config);
+      const workflow = createPairingExercise(f.config);
       const offered = await workflow.offer(f.request);
       assert.equal(offered.outcome, 'offered');
       assert.equal(offered.timeZone, 'America/Chicago');
@@ -78,18 +78,18 @@ test('the caller cannot enable a free, demo, staging or incorrectly paired setup
   const f = setup(t);
   const { config } = f;
   for (const drift of [{ profile: 'sales_demo_v04' }, { profile: 'free_test' }, { environment: 'production' }]) {
-    assert.throws(() => createLaunchAppointment({ ...config, binding: { ...config.binding, ...drift } }));
+    assert.throws(() => createPairingExercise({ ...config, binding: { ...config.binding, ...drift } }));
   }
-  assert.throws(() => createLaunchAppointment({ ...config, origin: 'free' }));
-  assert.throws(() => createLaunchAppointment({ ...config, backupOwnerId: config.ownerId }));
-  assert.throws(() => createLaunchAppointment({ ...config, adapter: { ...config.adapter,
+  assert.throws(() => createPairingExercise({ ...config, origin: 'free' }));
+  assert.throws(() => createPairingExercise({ ...config, backupOwnerId: config.ownerId }));
+  assert.throws(() => createPairingExercise({ ...config, adapter: { ...config.adapter,
     readAppointment: config.adapter.reserve } }));
   for (const field of ['termsVersion', 'integrationVersion', 'activationReference', 'policyVersion',
     'locationId', 'entryEvidenceKey', 'paidAcceptanceId', 'pairingId']) {
-    const other = createLaunchAppointment({ ...config, [field]: 'not-authorized' });
+    const other = createPairingExercise({ ...config, [field]: 'not-authorized' });
     noPromise(await other.offer(f.request));
   }
-  const w = createLaunchAppointment(config);
+  const w = createPairingExercise(config);
   for (const drift of [{ companyId: 'other' }, { activationVerified: true }, { admin: true }]) {
     assert.equal((await w.offer({ ...f.request, ...drift })).outcome, 'held');
   }
@@ -105,7 +105,7 @@ test('the caller cannot enable a free, demo, staging or incorrectly paired setup
 test('the original entry, separate Launch acceptance and active service must belong to the same paid location', async t => {
   for (const origin of ['direct_paid', 'reviewed_free_test']) {
     const f = setup(t, { origin });
-    const w = createLaunchAppointment(f.config);
+    const w = createPairingExercise(f.config);
     const { entry, acceptance, service } = f.paid;
     const changes = [
       [entry, { evidenceKey: 'wrong-key' }],
@@ -134,7 +134,7 @@ test('the original entry, separate Launch acceptance and active service must bel
     for (const edit of [{ locationKey: 'other' }, { clientId: 'other' }, { configurationVersion: 'other' },
       { billingMode: 'live' }, { environment: 'production' }]) {
       const owner = { ...f.config.paidOwner, ...edit };
-      const mismatched = createLaunchAppointment({ ...f.config, paidOwner: owner });
+      const mismatched = createPairingExercise({ ...f.config, paidOwner: owner });
       const scopes = [entry.scope, acceptance.scope, service.scope];
       entry.scope = acceptance.scope = service.scope = owner;
       noPromise(await mismatched.offer(f.request));
@@ -160,7 +160,7 @@ test('a corrected commercial source or cancellation cannot carry a previous choi
       if (selected && change === 'duplicate') rows.push(rows[0]);
       return rows;
     };
-    const w = createLaunchAppointment(f.config);
+    const w = createPairingExercise(f.config);
     const choice = f.selection(await w.offer(f.request));
     if (change === 'corrected') f.paid.entry.approvedAtMs--;
     noPromise(await w.select(choice));
@@ -196,7 +196,7 @@ test('private owner references stay with the paid reader and uninstalled claims 
   assert.equal(isInstalledBooking(accepted, source), true);
   assert.equal(isInstalledBooking(accepted, { ...source, scheduleRef: 'other' }), false);
   assert.equal(isInstalledBooking(accepted, { ...source, lineRef: 'other' }), false);
-  noPromise(await createLaunchAppointment(g.config).reconcile(g.request));
+  noPromise(await createPairingExercise(g.config).reconcile(g.request));
   g.paid.service.status = 'cancelled';
   noPromise(await installed.reconcile(g.request));
   assert.deepEqual(g.calls, once);
@@ -204,7 +204,7 @@ test('private owner references stay with the paid reader and uninstalled claims 
 
 test('incomplete, existing, repeated, sensitive, out-of-area and unsafe calls never become new visits', async t => {
   const f = setup(t);
-  const w = createLaunchAppointment(f.config);
+  const w = createPairingExercise(f.config);
   const { confirmation, intake } = f.review;
   for (const [change, reason] of [
     [{ relationship: 'repeat' }, 'repeat_request'],
@@ -231,7 +231,7 @@ test('incomplete, existing, repeated, sensitive, out-of-area and unsafe calls ne
 });
 
 test('a revised callback requires a new confirmed revision and new choice, then only the correction reaches CRM', async t => {
-  const f = setup(t), w = createLaunchAppointment(f.config);
+  const f = setup(t), w = createPairingExercise(f.config);
   const older = f.selection(await w.offer(f.request));
   f.review.revision++;
   f.review.contactRef = 'contact-two';
@@ -260,7 +260,7 @@ test('an existing operation cannot move to a different issue, contact or source 
     assert.ok(isVerifiedBooking(original));
     f.review[field] = 'replacement';
     f.review.confirmation[field] = f.review[field];
-    const reread = await createLaunchAppointment(f.config).reconcile(f.request);
+    const reread = await createPairingExercise(f.config).reconcile(f.request);
     assert.equal(reread.operationKey, original.operationKey);
     noPromise(reread);
     assert.equal(reread.reason, 'original_changed');
@@ -277,7 +277,7 @@ test('an earlier job for a different service or intent blocks a new reservation'
       rows[0].data[field] = 'another';
       return rows;
     };
-    const result = await createLaunchAppointment(f.config).offer(f.request);
+    const result = await createPairingExercise(f.config).offer(f.request);
     assert.equal(result.reason, 'job_changed');
     noPromise(result);
     assert.deepEqual(f.calls, none);
@@ -287,7 +287,7 @@ test('an earlier job for a different service or intent blocks a new reservation'
 test('only a canonical regional IANA time zone can define staffed hours', t => {
   const { config } = setup(t);
   for (const timeZone of ['+04:00', '-06', 'UTC', 'CST', 'Etc/GMT+6', 'US/Central', 'america/chicago', 'undisclosed']) {
-    assert.throws(() => createLaunchAppointment({ ...config, policy: { ...config.policy, timeZone } }));
+    assert.throws(() => createPairingExercise({ ...config, policy: { ...config.policy, timeZone } }));
   }
 });
 
@@ -305,7 +305,7 @@ test('one local staffed window must contain travel, service and buffers, excludi
   ]) {
     const f = setup(t, { startMs });
     Object.assign(f.config.policy, overrides);
-    const result = await createLaunchAppointment(f.config).offer(f.request);
+    const result = await createPairingExercise(f.config).offer(f.request);
     assert.equal(result.outcome, eligible ? 'offered' : 'office_review');
     assert.deepEqual(f.calls, none);
   }
@@ -313,7 +313,7 @@ test('one local staffed window must contain travel, service and buffers, excludi
 
 test('selection requires a live explicit choice for the signed offer and a matching, available window', async t => {
   for (const change of ['decline', 'missing', 'different', 'expired', 'duration', 'version', 'full', 'closed']) {
-    const f = setup(t), w = createLaunchAppointment(f.config);
+    const f = setup(t), w = createPairingExercise(f.config);
     const offer = await w.offer(f.request);
     const choice = change === 'missing' ? { ...f.request, accepted: true, offerId: offer.offerId, slotId: offer.slotId }
       : f.selection(offer, change !== 'decline');
@@ -347,7 +347,7 @@ test('travel start ends a live offer or reservation even when the permission and
       if (phase === 'reserve') f.clock.now = depart;
       return reserve(payload);
     };
-    const workflow = createLaunchAppointment(f.config);
+    const workflow = createPairingExercise(f.config);
     const offered = await workflow.offer(f.request);
     if (phase === 'offer') {
       noPromise(offered);
@@ -375,7 +375,7 @@ test('simultaneous workers and repeat calls for one logical request never dispat
   const a = open(), b = open();
   const outcomes = await Promise.all([select(a), select(b)]);
   assert.ok(outcomes.some(isVerifiedBooking));
-  const later = createLaunchAppointment(b.config);
+  const later = createPairingExercise(b.config);
   assert.equal((await later.offer(b.request)).outcome, 'booked');
   assert.equal(a.calls.reserve + b.calls.reserve, 1);
   assert.equal(a.calls.saveJob + b.calls.saveJob, 1);
@@ -398,21 +398,21 @@ test('only the independently active original call can receive an offer or supply
       if (change === 'handoff' || change === 'callback') f.recordEffect(change);
       return readAvailability(key);
     };
-    const held = await createLaunchAppointment(f.config).offer(f.request);
+    const held = await createPairingExercise(f.config).offer(f.request);
     assert.equal(held.outcome, 'office_review', change);
     assert.equal(held.offerId, undefined);
     assert.deepEqual(f.calls, none);
   }
   const open = database(t);
   const original = open(), second = open({ callId: 'second' });
-  const first = createLaunchAppointment(original.config);
+  const first = createPairingExercise(original.config);
   const offer = await first.offer(original.request);
   assert.equal(offer.outcome, 'offered');
   const mismatched = await first.select(second.selection(offer));
   assert.equal(mismatched.reason, 'selection_unverified');
-  assert.equal((await createLaunchAppointment(second.config).offer(second.request)).reason, 'call_unverified');
+  assert.equal((await createPairingExercise(second.config).offer(second.request)).reason, 'call_unverified');
   const differentCall = setup(t, { callId: 'second' });
-  const other = createLaunchAppointment(differentCall.config);
+  const other = createPairingExercise(differentCall.config);
   assert.notEqual((await other.offer(differentCall.request)).offerId, offer.offerId);
   assert.equal((await other.select(differentCall.selection(offer))).reason, 'selection_unverified');
   for (const f of [original, second, differentCall]) assert.deepEqual(f.calls, none);
@@ -439,7 +439,7 @@ test('a competing handoff, callback or hang-up blocks each actual write on separ
       assert.deepEqual(a.calls, { insertClaim: 1, reserve: stage === 'insertClaim' ? 0 : 1,
         saveJob: stage === 'saveJob' ? 1 : 0 });
       b.clock.now = a.clock.now;
-      const other = createLaunchAppointment(b.config);
+      const other = createPairingExercise(b.config);
       noPromise(await other.reconcile(b.request));
       noPromise(await other.offer(b.request));
       assert.deepEqual(b.calls, none);
@@ -462,7 +462,7 @@ test('only read-only reconciliation can verify an original choice after a normal
       }
       return rows;
     };
-    const first = createLaunchAppointment(a.config);
+    const first = createPairingExercise(a.config);
     const offer = await first.offer(a.request);
     const selectedAtMs = ++a.clock.now;
     const input = a.selection(offer);
@@ -474,7 +474,7 @@ test('only read-only reconciliation can verify an original choice after a normal
     b.close();
     const restart = open();
     restart.clock.now += 120000;
-    const flow = createLaunchAppointment(restart.config);
+    const flow = createPairingExercise(restart.config);
     noPromise(await flow.offer(restart.request));
     noPromise(await flow.select(input));
     const proof = await flow.reconcile(restart.request);
@@ -529,7 +529,7 @@ test('a newer choice fences the actual SQLite claim, reservation and CRM update 
       b.selection(offer, false);
       return write(payload);
     };
-    const first = createLaunchAppointment(a.config);
+    const first = createPairingExercise(a.config);
     offer = await first.offer(a.request);
     const result = await first.select(a.selection(offer));
     noPromise(result);
@@ -538,7 +538,7 @@ test('a newer choice fences the actual SQLite claim, reservation and CRM update 
     assert.equal(a.job().data.booking, null);
     assert.deepEqual(a.calls, { insertClaim: 1, reserve: stage === 'insertClaim' ? 0 : 1,
       saveJob: stage === 'saveJob' ? 1 : 0 });
-    noPromise(await createLaunchAppointment(b.config).reconcile(b.request));
+    noPromise(await createPairingExercise(b.config).reconcile(b.request));
     assert.deepEqual(b.calls, none);
   }
 });
@@ -564,7 +564,7 @@ test('withdrawal after a successful write preserves the originals without confir
       if (rows[0].data.booking && withdrawOnRead) b.selection(offer, false);
       return rows;
     };
-    const workflow = createLaunchAppointment(a.config);
+    const workflow = createPairingExercise(a.config);
     offer = await workflow.offer(a.request);
     const input = a.selection(offer);
     const originalChoice = a.config.adapter.readSelection()[0].data.selectionId;
@@ -581,7 +581,7 @@ test('withdrawal after a successful write preserves the originals without confir
     a.close();
     b.close();
     const restart = open();
-    const next = createLaunchAppointment(restart.config);
+    const next = createPairingExercise(restart.config);
     assert.equal(restart.config.adapter.readSelection()[0].data.accepted, false);
     noPromise(await next.reconcile(restart.request));
     // The same answer at the same timestamp after a refusal is a different
@@ -617,7 +617,7 @@ test('different slot IDs with overlapping protected intervals compete atomically
   const other = open({ companyId: 'fixture-company-b' });
   assert.ok(isVerifiedBooking(await select(other)));
   assert.notEqual(other.visit().operationKey, outcomes[0].operationKey);
-  const foreign = createLaunchAppointment({ ...other.config, adapter: a.config.adapter });
+  const foreign = createPairingExercise({ ...other.config, adapter: a.config.adapter });
   noPromise(await foreign.reconcile(other.request));
 });
 
@@ -631,7 +631,7 @@ test('an ambiguous negative lookup or an unrelated CRM job cannot authorize a fr
       else row.data = false;
       return [row];
     };
-    noPromise(await createLaunchAppointment(f.config).offer(f.request));
+    noPromise(await createPairingExercise(f.config).offer(f.request));
     assert.deepEqual(f.calls, none);
   }
 });
@@ -660,7 +660,7 @@ test('a delayed claim, reservation or CRM patch cannot commit at the exclusive d
       assert.equal(!!f.visit(), stage === 'saveJob');
       assert.equal(f.job().data.status, 'open');
       const calls = { ...f.calls };
-      noPromise(await createLaunchAppointment(f.config).reconcile(f.request));
+      noPromise(await createPairingExercise(f.config).reconcile(f.request));
       assert.deepEqual(f.calls, calls);
     }
   }
@@ -686,7 +686,7 @@ test('an edited calendar cannot publish a new booked status to the job during or
       assert.equal(result.appointmentVerified, false);
       assert.equal(f.job().data.status, 'open');
       assert.equal(f.calls.saveJob, phase === 'permission' ? 0 : 1);
-      noPromise(await createLaunchAppointment(office.config).reconcile(office.request));
+      noPromise(await createPairingExercise(office.config).reconcile(office.request));
       assert.deepEqual(office.calls, none);
     }
   }
@@ -705,7 +705,7 @@ test('a staff edit after the last check blocks the conditional CRM patch and kee
   assert.equal(result.appointmentVerified, true);
   assert.equal(f.job().data.status, 'assigned_by_staff');
   assert.ok(f.visit());
-  noPromise(await createLaunchAppointment(f.config).reconcile(f.request));
+  noPromise(await createPairingExercise(f.config).reconcile(f.request));
   assert.deepEqual(f.calls, once);
 });
 
@@ -725,7 +725,7 @@ for (const interrupted of ['insertClaim', 'reserve', 'saveJob']) {
     } finally { first.close(); }
     const f = open();
     f.clock.now += 120_000;
-    const restarted = createLaunchAppointment(f.config);
+    const restarted = createPairingExercise(f.config);
     const reread = await restarted.reconcile(f.request);
     if (interrupted === 'saveJob') assert.ok(isVerifiedBooking(reread));
     else noPromise(reread);
@@ -761,7 +761,7 @@ test('revoked service, staff edits, wrong identity and ambiguous or stale reads 
       return rows;
     };
     if (change === 'outage') adapter.readJob = () => { throw new Error('Synthetic outage'); };
-    noPromise(await createLaunchAppointment(f.config).reconcile(f.request));
+    noPromise(await createPairingExercise(f.config).reconcile(f.request));
     assert.deepEqual(f.calls, once);
   }
 });
@@ -816,7 +816,7 @@ test('calendar edits during CRM read cannot certify a cancelled, moved or replac
         if (rows[0].data.booking) f.editAppointment(patch);
         return rows;
       };
-      const workflow = createLaunchAppointment(f.config);
+      const workflow = createPairingExercise(f.config);
       const result = phase === 'select' ? await select(f, workflow) : await workflow.reconcile(f.request);
       noPromise(result);
       assert.equal(result.outcome, 'reconcile');

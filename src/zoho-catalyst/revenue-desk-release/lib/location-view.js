@@ -26,11 +26,16 @@ function handling(value) {
 function settings(option) {
   requireValid(Array.isArray(option?.services) && typeof option.callbackFallback === 'boolean');
   const managed = Object.hasOwn(option, 'backupMinutes');
-  if (managed) requireValid(Number.isSafeInteger(option.backupMinutes) && option.backupMinutes > 0);
+  requireValid(managed === Object.hasOwn(option, 'allowRoutineBooking'));
+  if (managed) requireValid(typeof option.allowRoutineBooking === 'boolean'
+    && Number.isSafeInteger(option.backupMinutes) && option.backupMinutes > 0 && option.backupMinutes <= 1440);
   const services = Array.from(option.services, service => `<li>${escape(service)}</li>`);
   return [
-    ['New callers', handling(option.newCaller)],
-    ['Existing callers', handling(option.existingCaller)],
+    ...(managed ? [['Routine visits', option.allowRoutineBooking
+      ? 'Offer eligible times. Confirm only after the calendar and job record agree.'
+      : 'Office schedules all visits. Do not offer a time.']] : []),
+    [managed ? 'New caller handoff' : 'New callers', handling(option.newCaller)],
+    [managed ? 'Existing caller handoff' : 'Existing callers', handling(option.existingCaller)],
     ['If staff cannot take a transfer', option.callbackFallback ? 'Offer an approved callback'
       : [option.newCaller, option.existingCaller].includes('warm_transfer') ? 'Hold for review' : 'Transfers off'],
     ['Hours', escape(option.hours)],
@@ -76,7 +81,7 @@ function renderLocationView(view, formToken) {
 <main class="wrap"><p class="label">Location call flow</p>
 <h1><bdi>${escape(name)}</bdi></h1><p>Office · <bdi>${escape(office)}</bdi></p>
 ${messages[message] ? `<p role="${message === 'stale' ? 'alert' : 'status'}">${messages[message]}</p>` : ''}
-<section><div class="bar"><h2>Current settings</h2><strong>Version ${version}</strong></div>
+<section><div class="bar"><h2>${Object.hasOwn(options[current], 'backupMinutes') ? 'Draft settings' : 'Current settings'}</h2><strong>Version ${version}</strong></div>
 <dl>${rows.join('')}</dl></section>
 <h2>${choices ? 'Review a preset' : 'No other presets available'}</h2>
 <p>Saving only updates this location in Development. It places no calls and sends no messages.

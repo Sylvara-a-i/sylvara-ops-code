@@ -62,6 +62,15 @@ send the report or activate a paid plan.
 **Paid Launch.** Use [one verified setup](lib/launch-setup.js) per location.
 The same approved revision supplies [coverage](lib/launch-coverage.js),
 routine visit windows, transfer rules, office owners and backup deadlines.
+Set `allowRoutineBooking` explicitly on each managed preset. New and
+existing caller handoffs describe office handling. They never grant an
+appointment. In office-only mode keep the same setup and handoff readers,
+and omit new offers. Retain original appointment references for staff.
+To check the change, release the office-only preset in a fictional setup,
+confirm a pending choice cannot save, then restore as a fresh revision.
+The old offer stays invalid. `createLaunchAppointment` requires an active
+setup with routine booking enabled. Keep `createPairingExercise` confined
+to pre-installation checks with fictional data and isolated adapters.
 Run the original service through its own qualification for each mode.
 A coverage decision still needs a separate admission. Confirm that staff
 pickup, simultaneous calls, closing boundaries and restoration behave as
