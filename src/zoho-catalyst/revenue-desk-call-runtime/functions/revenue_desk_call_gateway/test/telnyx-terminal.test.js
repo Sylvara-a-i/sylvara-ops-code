@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow, opaqueKeys } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
+const { createPilotConnections } = require('../lib/pilot-connections');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
 const { officeReferences } = require('../lib/telnyx-office');
 const { takeOfficeDraft, dispatchOfficeDraft } = require('../lib/telnyx-terminal');
@@ -3354,6 +3355,147 @@ function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired =
   return { f, control, readStop, readRestoration, automatic, restoration, cutoff, cutoffInput };
 }
 
+// Synthetic reader outputs only. This uses a different scope, key space and
+// receipts from the signed carrier fixture. It defines no Twilio wire format.
+function syntheticDirectPilot() {
+  const { store, clock, config } = runtimeFixture();
+  const table = config.tables.EVENT_RECEIPT_TABLE;
+  const scope = id('synthetic Twilio and Live pilot');
+  const iso = at => new Date(at).toISOString();
+  const deployment = { deploymentId: 'synthetic_direct', row: { ROWID: '1' }, activation: { scope },
+    coverageMode: 'AfterHoursOnly', actualStartAt: iso(NOW), expiresAt: iso(NOW + 60000),
+    callLimit: 25, countedCallKeys: [], stoppedAt: null };
+  const seal = (kind, ...parts) => keyedDigest(config.eventSecret, 'synthetic/' + kind, [scope, ...parts]);
+  const find = key => store.unique(table, 'EVENT_KEY', key);
+  const receipt = (entry, kind, key, data, at) => ({
+    EVENT_KEY: key, RECEIPT_KIND: 'fixture_' + kind, DEPLOYMENT_ID: deployment.deploymentId,
+    CALL_KEY: entry.callKey, CORRELATION_ID: entry.correlationId, STATUS: 'Completed',
+    EVENT_DATA_JSON: canonicalJson(data), PAYLOAD_FINGERPRINT: seal('evidence', canonicalJson(data)),
+    RECEIVED_AT: at, PROCESSED_AT: at,
+  });
+  const open = () => createPilotConnections({ scope, store, table, kind: 'fixture_connection',
+    admissionKind: 'fixture_admission', limit: 100, now: () => clock.value, keyFor: seal, seal, receipt, find,
+    findTerminal: ({ admission }) => find(seal('terminal', admission.admissionRef)),
+    immutable: ({ ROWID, ...row }, expected) => assert.deepEqual(row, expected) });
+
+  async function admit(i) {
+    const parent = seal('parent', i), child = seal('child', i), session = seal('live', i);
+    const admission = { scope, admissionRef: seal('prior', i), sessionRef: seal('pair', parent, session),
+      legRef: child, consentRef: seal('consent', i) };
+    const entry = { admission, admissionDigest: id(canonicalJson(admission)),
+      callKey: 'call_' + parent, correlationId: seal('correlation', i) };
+    const at = iso(clock.value);
+    const prior = receipt(entry, 'admission', admission.admissionRef,
+      { scope, admissionDigest: entry.admissionDigest, committedAt: at }, at);
+    const { row } = await store.insertUnique(table, 'EVENT_KEY', prior, ['PAYLOAD_FINGERPRINT']);
+    const proof = owner => ({ committedAt: Date.parse(owner.PROCESSED_AT),
+      admissionSeal: seal('committed', owner.ROWID, owner.PAYLOAD_FINGERPRINT) });
+    const original = async () => {
+      const owner = await find(prior.EVENT_KEY);
+      assert.deepEqual(owner, row);
+      return proof(owner);
+    };
+    const media = { parent, child, session, connectedAt: ++clock.value };
+    const observeConnection = async () => ({ scope, admissionRef: admission.admissionRef,
+      admissionDigest: entry.admissionDigest, admissionSeal: proof(row).admissionSeal, status: 'connected',
+      sessionRef: seal('pair', media.parent, media.session), legRef: media.child, conversationRef: media.session,
+      connectedAt: media.connectedAt, observedAt: clock.value });
+    const readers = { approvedDeployment: async () => structuredClone(deployment), original,
+      observeConnection, readHold: async () => null, maxAgeMs: 5000 };
+    return { entry, media, readers, confirm: (changes = {}) => open().confirm(entry, { ...readers, ...changes }) };
+  }
+  return { open, admit, deployment, clock, store };
+}
+
+test('pilot connection checks the synthetic Twilio parent, child, Live session and original approval', async () => {
+  const { admit, open, deployment, clock } = syntheticDirectPilot();
+  const { entry, confirm, media, readers } = await admit(1);
+  for (const field of ['parent', 'child', 'session']) {
+    const prior = media[field];
+    media[field] = id('other');
+    assert.equal(await confirm(), null);
+    media[field] = prior;
+  }
+  const witness = await readers.observeConnection();
+  await assert.rejects(open().disconnect(entry, await readers.original(), witness, []), { code: 'PILOT_CONNECTION_HELD' });
+  // A slow permission read must not make a future observation look timely.
+  assert.equal(await confirm({ observeConnection: async () => ({ ...witness, observedAt: clock.value + 1 }),
+    readHold: async () => { clock.value++; return null; } }), null);
+  const start = deployment.actualStartAt;
+  deployment.actualStartAt = new Date(media.connectedAt + 1).toISOString();
+  assert.equal(await confirm(), null);
+  deployment.actualStartAt = start;
+  for (const change of [{ status: 'offered' }, { admissionSeal: id('different') },
+    { admissionDigest: id('other') }, { admissionRef: id('other') }, { observedAt: clock.value - 1 }]) {
+    assert.equal(await confirm({ observeConnection: async () => ({ ...witness, ...change }) }), null);
+  }
+  let approved = true;
+  assert.equal(await confirm({ original: async () => approved ? readers.original() : { admissionSeal: id('revoked') },
+    observeConnection: async () => { approved = false; return witness; } }), null);
+  assert.equal(await confirm({ observeConnection: async () => {
+    deployment.activation = { scope: id('replacement') };
+    return witness;
+  } }), null);
+  deployment.activation = { scope: witness.scope };
+  assert.equal(await confirm({ readHold: async () => ({ RECEIVED_AT: new Date(clock.value).toISOString() }) }), null);
+  assert.equal(await confirm({ readHold: async () => { clock.value += readers.maxAgeMs + 1; return null; } }), null);
+  assert.equal((await open().read(deployment)).rows.length, 0);
+  assert.ok(await confirm());
+  assert.equal((await open().read(deployment)).connected, 1);
+});
+
+test('pilot connection refuses stale media after a slow final owner lookup', async () => {
+  const { admit, open, deployment, clock, store } = syntheticDirectPilot();
+  const { confirm, readers } = await admit(1);
+  const unique = store.unique.bind(store);
+  let delayed = false;
+  store.unique = async (...args) => {
+    const row = await unique(...args);
+    if (delayed && row === null) {
+      delayed = false;
+      clock.value++;
+    }
+    return row;
+  };
+  const readHold = async () => { clock.value += readers.maxAgeMs; return null; };
+  assert.equal(await confirm({ readHold: () => { delayed = true; return readHold(); } }), null);
+  assert.equal(delayed, false);
+  assert.equal((await open().read(deployment)).rows.length, 0);
+  assert.ok(await confirm({ readHold }));
+  assert.equal((await open().read(deployment)).connected, 1);
+});
+
+test('pilot connection keeps the synthetic Twilio 25th durable observation through lost reply and restart', async () => {
+  const { admit, open, deployment, clock, store } = syntheticDirectPilot();
+  for (let i = 1; i <= 24; i++) {
+    const call = await admit(i);
+    assert.ok(await call.confirm());
+  }
+  const last = await admit(25);
+  const pending = await admit(26);
+  const before = await open().read(deployment);
+  assert.equal(before.connected, 24);
+  assert.equal(before.reachedAt, null);
+  const insert = store.insertUnique.bind(store);
+  let writes = 0;
+  store.insertUnique = async (...args) => {
+    await insert(...args);
+    writes++;
+    throw new Error('lost reply');
+  };
+  const recordedAt = ++clock.value;
+  assert.ok(await last.confirm());
+  clock.value++;
+  assert.ok(await last.confirm());
+  pending.media.connectedAt = clock.value;
+  assert.equal(await pending.confirm(), null);
+  const ledger = await open().read(deployment);
+  assert.equal(writes, 1);
+  assert.equal(ledger.connected, 25);
+  assert.equal(ledger.reachedAt, recordedAt);
+  assert.deepEqual(deployment.countedCallKeys, []);
+});
+
 function pilotFixture() {
   const fixture = stopFixture({ approvedZip: true, requestKindRequired: true, connectionFenceRequired: true });
   const { f } = fixture;
@@ -3402,6 +3544,69 @@ test('pilot connection requires the signed activation, sealed original admission
   assert.equal((await f.run()).duplicate, true);
   assert.equal(f.deployment.HANDLED_COUNT, 1);
   assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_connection').length, 1);
+});
+
+test('pilot connection counts a signed no-request outcome once without creating a request', async () => {
+  const { f, connect } = pilotFixture();
+  await f.admit();
+  f.clock.value += 1000;
+  await connect();
+  await f.run();
+  const settle = () => intakeService(f, dispositionInput(f)).recordDisposition();
+  assert.deepEqual(await settle(), { status: 'DispositionVerifiedReportHeld', duplicate: false });
+  assert.equal((await settle()).duplicate, true);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal(requestOwners(f).length, 0);
+  assert.equal(JSON.parse(f.calls[0].CANONICAL_CALL_JSON).noRequest, true);
+});
+
+test('pilot connection preserves the first observed owner across a missing or replaced physical read', async () => {
+  for (const action of ['connect', 'disconnect', 'settle']) {
+    const { f, connect } = pilotFixture();
+    const { store } = f.host;
+    const disconnect = () => f.run(1, { ended: disconnected });
+    const replay = { connect, disconnect, settle: f.run }[action];
+    await f.admit();
+    f.clock.value += 1000;
+    if (action === 'disconnect') await disconnect();
+    else await connect();
+    const marker = f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_connection');
+    const unique = store.unique.bind(store);
+    let writes = 0;
+    const insert = store.insertUnique.bind(store);
+    store.insertUnique = async (...args) => { writes++; return insert(...args); };
+    for (const replacement of [null, { ...marker, ROWID: '999' }]) {
+      let changed = false;
+      store.unique = async (...args) => {
+        if (!changed && args[2] === marker.EVENT_KEY) {
+          changed = true;
+          return replacement;
+        }
+        return unique(...args);
+      };
+      await assert.rejects(replay(), { code: 'PILOT_CONNECTION_HELD' });
+      assert.equal(changed, true);
+      assert.equal(writes, 0);
+      assert.equal(f.deployment.HANDLED_COUNT, 0);
+    }
+  }
+});
+
+test('pilot connection never backfills a lost marker after a disconnected terminal', async () => {
+  for (const positive of [true, false]) {
+    const { f, connect } = pilotFixture();
+    const disconnect = () => f.run(1, { ended: disconnected });
+    await f.admit();
+    await disconnect();
+    const index = f.receipts.findIndex(row => row.RECEIPT_KIND === 'telnyx_connection');
+    assert.ok(index >= 0);
+    f.receipts.splice(index, 1);
+    const original = structuredClone(f.receipts);
+    f.clock.value++;
+    await assert.rejects(positive ? connect() : disconnect(), { code: 'PILOT_CONNECTION_HELD' });
+    assert.deepEqual(f.receipts, original);
+    assert.equal(f.deployment.HANDLED_COUNT, 0);
+  }
 });
 
 test('pilot connection cannot supersede a disconnected terminal, Stop or expiry', async () => {

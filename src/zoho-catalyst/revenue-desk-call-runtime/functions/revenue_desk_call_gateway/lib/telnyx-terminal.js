@@ -355,7 +355,8 @@ function createTerminalReader(input, runtime) {
   function connectionLedger(source) {
     return createPilotConnections({ scope, store: source, table: receipts, kind: 'telnyx_connection',
       admissionKind: 'telnyx_admission', limit: JOURNAL_LIMIT, now, keyFor, seal, receipt, immutable,
-      find: key => source.unique(receipts, 'EVENT_KEY', key) });
+      find: key => source.unique(receipts, 'EVENT_KEY', key),
+      findTerminal: ({ admission }) => source.unique(receipts, 'EVENT_KEY', keyFor('admission', admission.admissionRef)) });
   }
   const connections = fenced && connectionLedger(store);
 
@@ -730,30 +731,17 @@ function createTerminalReader(input, runtime) {
   async function recordConnection(...args) {
     requireEvidence(!args.length);
     const entry = await readEntry();
-    const before = await approvedDeployment(entry.admission);
-    const proof = await original(entry, before);
-    const facts = await observe(readConnection, terminalKey, 'connection',
-      ['admissionDigest', 'admissionSeal', 'sessionRef', 'legRef', 'conversationRef', 'status', 'connectedAt'],
-      { admissionRef });
-    requireEvidence(facts.status === 'connected' && facts.admissionDigest === entry.admissionDigest
-      && facts.admissionSeal === proof.admissionSeal && facts.sessionRef === entry.admission.sessionRef
-      && facts.legRef === entry.admission.legRef && digest(facts.conversationRef)
-      && Number.isSafeInteger(facts.connectedAt) && facts.connectedAt >= proof.committedAt
-      && facts.connectedAt <= facts.observedAt && facts.connectedAt < timestamp(before.expiresAt));
-    const current = await approvedDeployment(entry.admission);
-    const known = await connections.read(current);
-    const hold = await readHold();
-    requireEvidence(current.coverageMode === 'AfterHoursOnly' && isDeepStrictEqual(before.activation, current.activation)
-      && before.row.ROWID === current.row.ROWID && (await original(entry, current)).admissionSeal === proof.admissionSeal
-      && (!hold || facts.connectedAt < timestamp(hold.RECEIVED_AT))
-      && (known.reachedAt === null || facts.connectedAt <= known.reachedAt)
-      && (!current.stoppedAt || facts.connectedAt <= timestamp(current.stoppedAt)));
-    const started = now();
-    requireEvidence(started >= facts.observedAt && started - facts.observedAt <= config.maxSignatureAgeMs);
-    await connections.record(entry, proof, facts, known.rows);
+    const confirmed = await connections.confirm(entry, {
+      approvedDeployment, original, readHold, maxAgeMs: config.maxSignatureAgeMs,
+      observeConnection: () => observe(readConnection, terminalKey, 'connection',
+        ['admissionDigest', 'admissionSeal', 'sessionRef', 'legRef', 'conversationRef', 'status', 'connectedAt'],
+        { admissionRef }),
+    });
+    requireEvidence(confirmed);
+    const { started, current, hold, connectedAt } = confirmed;
     if (hold || current.testStatus === 'Stopped') return Object.freeze({ status: 'AdmissionsHeld' });
     const result = await automaticCutoffResult(started, current, entry.admission, entry.callKey);
-    requireEvidence(!result.stoppedAt || facts.connectedAt <= timestamp(result.stoppedAt));
+    requireEvidence(!result.stoppedAt || connectedAt <= timestamp(result.stoppedAt));
     return result.status === 'AutomaticCutoffNotDue' ? Object.freeze({ status: 'ConnectionRecorded' }) : result;
   }
 
@@ -1178,14 +1166,16 @@ function createTerminalReader(input, runtime) {
     const existing = await store.unique(calls, 'CALL_KEY', callKey);
     if (fenced) {
       const first = await connections.read(deployment, snapshot.proofs);
+      const priorTerminal = snapshot.events.find(row => row.CALL_KEY === callKey);
       // A terminal can close a never-connected admission. It cannot
       // backfill a positive connection or substitute a different one.
       if (terminal.status === DISCONNECTED) {
         requireEvidence(!existing);
         noConnectedWork(snapshot, callKey);
-        await connections.record(entry, proof, terminal);
+        if (priorTerminal) await connections.settled(entry, proof, terminal, priorTerminal, first.rows);
+        else await connections.disconnect(entry, proof, terminal, first.rows);
       } else {
-        connections.matches(first.rows.find(row => row.CALL_KEY === callKey), entry, proof, terminal);
+        await connections.settled(entry, proof, terminal, priorTerminal ?? pair.event, first.rows);
         requireEvidence((first.reachedAt === null || (deployment.testStatus !== 'Live' && terminal.connectedAt <= first.reachedAt))
           && (!deployment.stoppedAt || terminal.connectedAt <= timestamp(deployment.stoppedAt))
           && (!snapshot.hold || terminal.connectedAt < timestamp(snapshot.hold.RECEIVED_AT)));
