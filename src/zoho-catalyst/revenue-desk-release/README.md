@@ -1,5 +1,38 @@
 # Revenue Desk Release Boundary
 
+### Private location settings
+
+The [location editor and policy](lib/location-settings.js) share a reviewed
+Development configuration. The [page](lib/location-page.js) compares complete
+presets and saves a new draft version. Neither the editor nor the operator
+can release settings to a phone line. This package installs no route or store.
+
+- Resolve the operator and exact location on the server. Pin the company,
+  office destination, template version and approved combinations of hours,
+  service area, services and new or existing caller handling. Keep labels
+  descriptive. The host must independently verify coverage and local hours.
+- Use a fixed private HTTPS page without parameters. Supply the original
+  Origin, content type and at most 256 raw bytes. Return all response headers.
+  Bind a fresh unpredictable form token to the actor, session and catalog.
+  Reject duplicate headers and do not log submitted forms.
+- Authorize on every request. Read one scoped current and previous pair
+  independently. Honor the abort signal, deadline and revocation at the
+  atomic compare-and-append. Reject a changed head or expired permission.
+  Do not retry an unconfirmed save. Reconcile the exact history first.
+- Supply the separately approved revision to the office policy. Confirm the
+  same active release before and after the intake decision. Require a fresh
+  service decision during this lookup for a callback or transfer. A cached
+  response cannot renew routing permission. Preserve immediate-danger
+  handling. Keep the release and office acceptance readers independent.
+  A draft cannot change an active call. A withdrawn or changed release
+  stops that decision.
+
+For a Development smoke test, open the same fictional location in two tabs.
+Compare and save a change in the first, then confirm the stale second save
+cannot overwrite it. Restore the previous choice as a new version. Verify
+the other location and the released policy stayed unchanged. Revoke access
+and confirm the draft is unavailable. Do not dial, transfer or send.
+
 ### First paid Launch office decisions
 
 [The Development policy](lib/launch-office-policy.js) implements the private
