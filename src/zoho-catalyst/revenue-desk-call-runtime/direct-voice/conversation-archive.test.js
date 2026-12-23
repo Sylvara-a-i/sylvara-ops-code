@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { setImmediate: turn } = require('node:timers/promises');
 const { randomBytes, createSecretKey } = require('node:crypto');
+const { isDeepStrictEqual: same } = require('node:util');
 const test = require('node:test');
 const { fixture, NOW, disputed } = require('./test-fixture');
 const { split } = require('./split-fixture');
@@ -27,10 +28,11 @@ function setup(handset = false) {
   const rows = new Map();
   state.attempts = 0;
   const archive = Object.freeze({ archiveRef: conversation.archiveRef, key: createSecretKey(randomBytes(32)),
-    insertOnce(row, signal) {
+    async insertOnce(row, signal) {
       signal.throwIfAborted();
       state.attempts++;
       if (rows.has(row.reviewKey)) return 'duplicate';
+      if (state.beforeInsert) await state.beforeInsert();
       rows.set(row.reviewKey, structuredClone(row));
       if (state.lostInsert) throw new Error('private write uncertain');
       return 'inserted';
@@ -281,7 +283,10 @@ test('a single normal close does not imply a complete or safe exchange', async t
     assert.equal(await f.close(), 'closed');
     const status = ['refusal', 'sensitive'].includes(mode) ? 'withheld' : 'incomplete';
     assert.deepEqual(reviews()[0]?.payload.review, { status });
-    assert.equal((await read('review')).status, status);
+    const owner = await read('review_owner');
+    assert.deepEqual(Object.keys(owner).sort(), ['reviewKey', 'status']);
+    assert.equal(owner.status, status);
+    assert.ok(same(await read('review'), owner));
     assert.equal(rows.size, 0);
     assert.equal((await read('terminal')).supplierSeconds, 20);
   }
@@ -351,6 +356,8 @@ test('a lost archive write or ambiguous readback cannot lose a corrected request
     assert.equal(await f.tool(2, true), 'received');
     state.at = NOW + 32000;
     state.lostInsert = mode === 'write';
+    let reservation;
+    state.beforeInsert = async () => { reservation = await read('review_owner'); };
     state.inspect = row => {
       if (mode === 'revoked') state.grant.transcriptionApproved = false;
       if (mode === 'missing') return [];
@@ -361,8 +368,14 @@ test('a lost archive write or ambiguous readback cannot lose a corrected request
     assert.equal((await read('terminal')).verified, true);
     assert.equal((await read('final')).revision, 2);
     assert.equal(await read('review'), null);
-    assert.equal((await read('review_owner')).status, 'review_required');
+    assert.deepEqual(Object.keys(reservation).sort(), ['deleteAt', 'digest', 'reviewKey', 'status']);
+    assert.equal(reservation.status, 'review_required');
+    const stored = s.rows.get(reservation.reviewKey);
+    assert.ok(stored && stored.reviewKey === reservation.reviewKey && stored.digest === reservation.digest);
+    assert.ok(stored.deleteAt === reservation.deleteAt && reservation.deleteAt === s.conversation.deleteAt);
     assert.equal(await run('review', reviews()[0].payload), 'held');
+    assert.ok(same(await read('review_owner'), reservation));
+    assert.equal(await read('review'), null);
     assert.equal(state.attempts, 1);
     if (mode === 'revoked') continue;
     await s.finishCarrier();

@@ -79,9 +79,10 @@ function walkthrough() {
         <small>Verify two different people during setup, even if their titles differ.</small>
         ${menu('due', 'Review by', ['Next opening', 'Within 30 staffed minutes', 'Within one staffed hour'],
           'Agree on a deadline')}
-        <small data-prompt hidden>Act on overflow during the staffed shift. Choose a prompt review time.</small>
+        <small data-prompt hidden>Check overflow requests promptly. Only staffed minutes count toward the deadline.</small>
         <label class="trial-notify"><input data-pick="notify" type="checkbox" autocomplete="off">
           Also notify a verified company inbox</label>
+        <small>Choose the Results Review recipient separately.</small>
       </fieldset>
       <fieldset><legend>If the caller needs another way to reach you</legend>
         <p>Use this if they decline, ask for a person or cannot finish.</p>
@@ -93,7 +94,7 @@ function walkthrough() {
       <ol><li><strong>Answer</strong><p data-view="answer"></p></li>
         <li><strong>Confirm the details</strong><p>Read back the reason, service area, callback number and preferred time.
           Ask “Is that right?” If they say no, correct the details and ask again. Save only after a clear yes.</p></li>
-        <li><strong>Send one request to the office</strong><p>Tell the caller it’s saved only after an independent check confirms a match.
+        <li><strong>Add the request to the office queue right away</strong><p>Tell the caller it’s saved only after an independent check confirms a match.
           If you can’t verify the save, say so. No appointment is booked.</p><p data-view="office"></p></li>
       </ol>
       <div class="trial-alt"><strong>Only if needed</strong><p data-view="alternative"></p></div>
@@ -174,6 +175,7 @@ function mountWalkthrough(root) {
     if (priority === 'sylvara_first') {
       answer += closed ? ' Sylvara answers first after closing.' : ' Sylvara answers first.';
       answer += ' A direct answer alone does not prove a missed call.';
+      if (mode === 'AlwaysOn') answer += ' At signing, acknowledge that answering first can bypass staff and reach the 25-call limit quickly.';
     }
     if (custom) {
       const days = Array.from(root.querySelectorAll('[data-custom] input:checked'), input => input.value);
@@ -202,8 +204,10 @@ function mountWalkthrough(root) {
       const alternate = sameRole ? 'Another ' + backup.toLowerCase() : backup;
       const timing = due === 'Next opening' ? 'at opening, or right away if the office is open' : due.toLowerCase();
       office = owner + ' reviews the request ' + timing + '. Backup · ' + alternate + '.';
+      if (due !== 'Next opening') office += ' Review time can carry into the next shift.';
     }
-    if (field('notify').checked) office += ' Send a private alert to the verified inbox only after confirming the save.';
+    office += field('notify').checked ? ' Send a private alert to the verified inbox only after confirming the save.'
+      : ' Office queue only. No email alert.';
     output('office', office);
     if (!fallbackChoice || fallbackChoice.value === 'review') pending.push('caller fallback');
     output('alternative', (fallbackChoice?.dataset.detail || 'Choose a direct fallback.')

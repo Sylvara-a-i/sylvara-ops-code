@@ -189,7 +189,38 @@ A qualification copy is never a company-facing transcript.
    Do not attach the review copy to the tablet, Mail, CRM, billing, reports
    or customer portal.
 
+For the isolated qualification use the [private review host helper](../scripts/qualified-conversation-review.js).
+Pin the original selection, release and clock on the server. Supply a
+read-only effects reader and separate permission and archive readers.
+The permission reader must authenticate the one reviewer, match the
+original consent receipt and check for withdrawal. Never let the browser
+choose the call, purpose, identity, key or archive. The helper checks the
+original call and closing records around one archive read. It needs
+no live voice access and remains outside the worker packages.
+
+Treat a missing or disputed result as unavailable. Resolve the original
+receipt privately without repeating the call or the archive write.
+Keep access off until the independent reads, storage, removal and backup
+controls have been verified separately. Removing this reader leaves the
+original removal deadlines in force.
+
+For removal checks include every reserved review key, even if an archive
+write lost its acknowledgment. The reservation records the deadline and
+digest before the insert. Only a separate, confirmed readback can support
+review. Never repeat the write to try to obtain that confirmation.
+
+At the original deadline use the [presence check](../scripts/qualified-conversation-retention.js)
+with the same pinned qualification, restricted effects reader and a
+separate metadata-only reader. Provide no archive key or content access.
+Check once more after the agreed recovery interval, before the original
+journal expires. Record the two observation times privately. A missing,
+denied, late or incomplete response is unknown. A copy that remains or
+reappears needs containment and reconciliation. A withdrawal keeps
+content closed and the removal obligation in force. Verify storage and
+backup removal separately even when both reads observe absence.
+
 Run the [split-host tests](conversation-archive.test.js) plus
+[`qualified-conversation-review.test.js`](qualified-conversation-review.test.js),
 `conversation-text.test.js`, `development-authority.test.js` and the
 ordinary Live suites. Exercise two reviewer identities, a changed deadline,
 a late opt-out, an interrupted archive write and an expired read in isolated

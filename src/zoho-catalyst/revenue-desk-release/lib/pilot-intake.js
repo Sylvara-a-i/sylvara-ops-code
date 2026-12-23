@@ -115,6 +115,25 @@ function matchesIntake(plan, intake, signed, verified, at) {
   } catch { return false; }
 }
 
+// Copy only the matched discussion choices. IDs and resolved destinations
+// belong in the authenticated setup, even when both staff have the same role.
+function operatorSummary(plan, intake) {
+  const { choice, window } = intake.submission;
+  const { schedule, priority, staff, onCall, custom, warning, owner, backup, due, notify, fallback } = choice;
+  const rule = value => value === null ? null : Object.freeze({ trigger: value.trigger, ring: value.ring });
+  const permissionExpiresAt = intake.permission.validUntil;
+  return Object.freeze({
+    schedule, priority, staff: rule(staff), onCall: rule(onCall),
+    custom: custom === null ? null : Object.freeze({
+      days: Object.freeze([...custom.days]), from: custom.from, until: custom.until,
+    }),
+    warning, ownerRole: owner.role, backupRole: backup.role, due, notify, fallback,
+    timeZone: plan.businessHours.timeZone, permissionExpiresAt,
+    // Both ends are exclusive. A partial overlap never rewrites signed hours.
+    permissionEndsInsideWindow: permissionExpiresAt < window.until,
+  });
+}
+
 /**
  * Inspect the signed scope before staging. The trusted host brackets a new
  * permission read with its own clock. Report the signed window, never a
@@ -130,7 +149,8 @@ function reviewPilotStaging(plan, record, context) {
     || readStartedAt < verified.verifiedAt || readStartedAt > intake.permission.observedAt
     || reviewedAt - readStartedAt > maxEvidenceAgeMs) return null;
   return Object.freeze({ status: 'intake_matched', routeRef: plan.routeRef, reviewedAt,
-    window: Object.freeze({ ...intake.confirmation.window }), liveAuthority: false });
+    window: Object.freeze({ ...intake.confirmation.window }), operatorSummary: operatorSummary(plan, intake),
+    liveAuthority: false });
 }
 
 // Starting service additionally requires the actual first start inside the

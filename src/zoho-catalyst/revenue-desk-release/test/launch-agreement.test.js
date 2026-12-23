@@ -141,6 +141,138 @@ test('only an independent paid acceptance can own one activation and the followi
   }
 });
 
+function setEntry(f, reference) {
+  f.batch.snapshot.entry.evidenceKey = reference;
+  f.batch.snapshot.service.entryEvidenceKey = reference;
+  f.acceptance.entryEvidenceKey = reference;
+  if (f.batch.snapshot.reviewedTest) f.batch.snapshot.reviewedTest.evidenceKey = reference;
+}
+
+test('a live or unreviewed test cannot reserve setup, even with a matching paid acceptance', t => {
+  const db = database(t);
+  const make = () => launchFixture({ entryKind: 'reviewed_free_test' });
+  const original = make(), { entry, crm } = original.batch.snapshot;
+  for (const change of [
+    { Test_Status: 'Live' }, { Test_Status: 'Rolled Back' }, { Test_End_At: null },
+    { Results_Review_At: null }, { Results_Review_At: '2029-01-01T00:00:00Z' },
+    { Results_Review_At: new Date(entry.reviewedAtMs + 1).toISOString() },
+    { Test_End_At: crm.deal.Results_Review_At },
+  ]) {
+    const f = make();
+    Object.assign(f.batch.snapshot.crm.deal, change);
+    hold(accept(db, f));
+  }
+  for (const field of ['Test_Status', 'Test_End_At', 'Results_Review_At']) {
+    const f = make();
+    delete f.batch.snapshot.crm.deal[field];
+    hold(accept(db, f));
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM launch_agreements').get().n, 0);
+  crm.deal.Results_Review_At = new Date(entry.reviewedAtMs).toISOString();
+  assert.equal(accept(db, original).status, 'verified');
+  const next = original.month(february);
+  next.snapshot.crm.deal.Test_Status = 'Live';
+  hold(guardFor(db, original).review(next));
+});
+
+test('direct qualification cannot bypass a test already recorded on the same Deal', t => {
+  const db = database(t);
+  const direct = () => launchFixture({ entryKind: 'direct_paid' });
+  const empty = { Test_Status: 'Not Started', Test_Start_At: null, Test_End_At: null, Results_Review_At: null };
+  for (const patch of [{ Test_Status: 'Live' }, { Test_Status: 'Completed' }, { Test_Status: 'Rolled Back' },
+    ...['Test_Start_At', 'Test_End_At', 'Results_Review_At'].map(k => ({ [k]: '2025-12-08T21:10:00Z' }))]) {
+    const f = direct();
+    Object.assign(f.batch.snapshot.crm.deal, empty, patch);
+    hold(accept(db, f));
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM launch_agreements').get().n, 0);
+  const f = direct();
+  Object.assign(f.batch.snapshot.crm.deal, empty);
+  assert.equal(accept(db, f).status, 'verified');
+});
+
+test('the same restored test and attended review must precede each new conversion', t => {
+  const db = database(t);
+  const make = tag => launchFixture({ entryKind: 'reviewed_free_test', tag });
+  const original = make('first');
+  const { reviewedTest: proof } = original.batch.snapshot;
+  const missing = make('first');
+  delete missing.batch.snapshot.reviewedTest;
+  hold(accept(db, missing));
+  for (const patch of [
+    { source: 'proposal' }, { testRef: proof.closeoutRef }, { closeoutRef: null }, { clientId: 'other' },
+    { crmAccountId: 'other' }, { crmDealId: 'other' }, { locationKey: 'other' }, { billingOrganizationId: 'other' },
+    { evidenceKey: 'other' }, { completedAtMs: proof.completedAtMs - 1 }, { verifiedAtMs: proof.completedAtMs },
+    { verifiedAtMs: proof.reviewedAtMs + 1 }, { reviewedAtMs: proof.reviewedAtMs - 1 }, { extra: true },
+  ]) {
+    const other = make('first');
+    Object.assign(other.batch.snapshot.reviewedTest, patch);
+    hold(accept(db, other));
+  }
+  const direct = launchFixture({ tag: 'first' });
+  direct.batch.snapshot.reviewedTest = proof;
+  hold(accept(db, direct));
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM launch_agreements').get().n, 0);
+  assert.equal(accept(db, original).status, 'verified');
+  for (const field of ['testRef', 'closeoutRef']) {
+    const reused = make('second');
+    reused.batch.snapshot.reviewedTest[field] = proof[field];
+    hold(accept(db, reused));
+    const drift = make('first');
+    drift.batch.snapshot.reviewedTest[field] = 'e'.repeat(64);
+    hold(accept(db, drift));
+    const directReuse = launchFixture({ tag: 'second' });
+    setEntry(directReuse, proof[field]);
+    hold(accept(db, directReuse));
+  }
+  const changed = original.month(february);
+  changed.snapshot.reviewedTest.verifiedAtMs++;
+  hold(guardFor(db, original).review(changed));
+  assert.equal(accept(db, make('second')).setupMinor, 0);
+  assert.equal(accept(db, original).duplicate, true);
+});
+
+test('one Results Review or qualification cannot supply another location or a second origin', t => {
+  for (const entryKind of ['reviewed_free_test', 'direct_paid']) {
+    const db = database(t);
+    const original = launchFixture({ tag: 'first', entryKind });
+    const first = accept(db, original);
+    const ref = original.acceptance.entryEvidenceKey;
+    const otherLocation = { ...original.scope, locationKey: 'second', crmDealId: 'second_deal', deploymentId: 'second' };
+    for (const other of [
+      launchFixture({ tag: 'second', entryKind }),
+      launchFixture({ tag: 'second', entryKind, scope: otherLocation, setup: full }),
+      launchFixture({ tag: 'second', entryKind: entryKind === 'direct_paid' ? 'reviewed_free_test' : 'direct_paid' }),
+    ]) {
+      setEntry(other, ref);
+      hold(accept(db, other));
+    }
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM launch_agreements').get().n, 1);
+    assert.equal(accept(db, original).duplicate, true);
+    assert.equal(guardFor(db, original).review(original.month(february)).agreementRef, first.agreementRef);
+    assert.equal(accept(db, launchFixture({ tag: 'second', entryKind })).setupMinor, 0);
+    const separate = launchFixture({ tag: 'first', entryKind,
+      scope: { ...original.scope, billingOrganizationId: 'independent_org' } });
+    assert.equal(accept(db, separate).status, 'verified');
+  }
+});
+
+test('entry evidence stays separate from setup, acceptance and service start decisions', t => {
+  const db = database(t), first = launchFixture({ tag: 'first' });
+  assert.equal(accept(db, first).status, 'verified');
+  const next = launchFixture({ tag: 'second' });
+  for (const f of [first, next]) {
+    for (const ref of [f.setup.decisionRef, f.acceptance.paidAcceptanceId, f.batch.snapshot.service.activationReference]) {
+      setEntry(next, ref);
+      hold(accept(db, next));
+    }
+  }
+  const reuse = launchFixture({ tag: 'second' });
+  reuse.batch.snapshot.service.paidAcceptanceId = reuse.acceptance.paidAcceptanceId = first.acceptance.entryEvidenceKey;
+  hold(accept(db, reuse));
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM launch_agreements').get().n, 1);
+});
+
 test('a deployment or billing customer claimed by a different owner cannot consume a setup', t => {
   for (const entryKind of ['direct_paid', 'reviewed_free_test']) {
     const db = database(t);
@@ -228,7 +360,8 @@ test('changed accepted terms or setup details stop renewal and further setup awa
   const row = db.prepare('SELECT * FROM launch_agreements').get();
   for (const [field, value] of Object.entries({
     accepted_terms: JSON.stringify({ ...JSON.parse(row.accepted_terms), baseChargeMinor: row.amount }),
-    pair: row.line, setup_decision: 'quoted', setup_kind: 'custom', decision_ms: row.decision_ms - 1
+    pair: row.line, setup_decision: 'quoted', setup_kind: 'custom', decision_ms: row.decision_ms - 1,
+    entry_evidence: row.paid_acceptance
   })) {
     const update = db.prepare(`UPDATE launch_agreements SET ${field}=?`);
     update.run(value);
@@ -241,6 +374,36 @@ test('changed accepted terms or setup details stop renewal and further setup awa
   db.exec('ALTER TABLE launch_agreements DROP COLUMN pair');
   hold(accept(db, f));
   hold(accept(db, launchFixture({ tag: 'later' })));
+});
+
+test('an earlier detailed agreement replays without inventing evidence for another entry', t => {
+  const db = database(t);
+  const f = launchFixture({ entryKind: 'reviewed_free_test' });
+  assert.equal(accept(db, f).status, 'verified');
+  const row = db.prepare('SELECT * FROM launch_agreements').get();
+  const fields = ['subscription', 'organization', 'policy', 'business', 'client', 'customer',
+    'location', 'activation', 'reference', 'deal', 'decision', 'line', 'quote', 'included_for',
+    'binding', 'approval', 'amount', 'observed_ms', 'decision_ms', 'accepted_terms', 'setup_kind',
+    'setup_decision', 'pair', 'deployment', 'paid_acceptance'];
+  const prior = createHash('sha256').update(JSON.stringify(['launch-agreement-v3',
+    ...fields.map(name => row[name])])).digest('hex');
+  db.exec(`ALTER TABLE launch_agreements RENAME TO source_fixture;
+    CREATE TABLE launch_agreements AS SELECT ${fields.join(',')},agreement FROM source_fixture;`);
+  db.prepare('UPDATE launch_agreements SET agreement=?').run(prior);
+  const history = db.prepare('SELECT * FROM launch_agreements').all();
+  const next = f.month(february);
+  for (const { snapshot } of [f.batch, next]) {
+    delete snapshot.reviewedTest;
+    for (const name of ['Test_Status', 'Test_End_At', 'Results_Review_At']) delete snapshot.crm.deal[name];
+  }
+  assert.equal(guardFor(db, f).review(next).agreementRef, prior);
+  assert.equal(accept(db, f).agreementRef, prior);
+  next.snapshot.crm.deal.Test_Status = 'Live';
+  hold(guardFor(db, f).review(next));
+  const noEvidence = accept(db, launchFixture({ tag: 'another' }));
+  hold(noEvidence);
+  assert.deepEqual(noEvidence.holds, ['setup_history_unverified']);
+  assert.deepEqual(db.prepare('SELECT * FROM launch_agreements').all(), history);
 });
 
 test('prior receipt formats remain readable and cannot allocate another setup', t => {

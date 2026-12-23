@@ -1,6 +1,8 @@
 'use strict';
 
 const { isDeepStrictEqual: same } = require('node:util');
+const { createHash } = require('node:crypto');
+const { validReviewOwner } = require('../../crm-billing-orchestrator/tools/billing-review-scope');
 const { isPilotActivation, independentEventRef } = require('./pilot-activation');
 const { checkedApproval } = require('./pilot-admission');
 const { pilotCallbackDue } = require('./pilot-callback-clock');
@@ -246,7 +248,19 @@ function reviewPilotQueue(office, { plan, activation, readAssignments, now, time
 
 /** A read-only Development Results Review. The independent closure and
  * audience checks also cover a late settlement or withdrawn grant. */
-function reviewPilotCloseout(office, { plan, activation, options, readClosure, readAudience, timeoutMs = 5000 }) {
+function reviewPilotCloseout(office, readers) {
+  return readCloseout(office, readers, null);
+}
+
+/** Private comparison only. A prepared report is not evidence of attendance.
+ * Preserve the exact restored test and office revision without adding any
+ * paid references or conversion capabilities to the customer report. */
+function reviewPilotConversion(office, readers, owner, readMeeting) {
+  if (!validReviewOwner(owner) || typeof readMeeting !== 'function') return null;
+  return readCloseout(office, readers, { owner: Object.freeze({ ...owner }), readMeeting });
+}
+
+function readCloseout(office, { plan, activation, options, readClosure, readAudience, timeoutMs = 5000 }, conversion) {
   return readPilotOffice(office, plan, activation, () => options.now(), timeoutMs, async ({ read, clock, limit }) => {
     check(typeof readClosure === 'function' && typeof readAudience === 'function' && readClosure !== readAudience);
     const { binding, signedRef, reportRef } = activation;
@@ -259,6 +273,19 @@ function reviewPilotCloseout(office, { plan, activation, options, readClosure, r
       return record;
     }
     const approved = await audience();
+    let meeting;
+    if (conversion) {
+      const { owner, readMeeting } = conversion;
+      check(owner.clientId === plan.scope.companyId && owner.locationKey === plan.scope.locationId
+        && readMeeting !== readClosure && readMeeting !== readAudience);
+      const { value, observedAt } = await read(readMeeting);
+      const { evidenceKey, reviewedAtMs } = value;
+      check(time(reviewedAtMs) && reviewedAtMs <= observedAt && independentEventRef(activation, evidenceKey)
+        && same(value, { source: 'independent_readback', access: 'approved', owner, status: 'attended',
+          evidenceKey, reviewedAtMs, journeyRef: plan.journeyRef, dealRef: plan.dealRef, signedRef, reportRef,
+          activationRef: binding.activationRef, periodId: office.periodId, officeVersion: office.version }));
+      meeting = value;
+    }
     const { value: closure, observedAt } = await read(readClosure);
     check(exact(closure, ['source', 'deployment', 'history', 'restoration', 'manualStop', 'admissionRefs', 'handoffs'])
       && closure.restoration === 'verified');
@@ -272,12 +299,28 @@ function reviewPilotCloseout(office, { plan, activation, options, readClosure, r
       for (const key of ['callRef', 'admissionDigest', 'conversationRef', 'sourceEvidenceId']) evidence.add(item[key]);
     }
     const { totals, attention } = reviewHandoffs(plan, office, activation, closure.handoffs, history.observedAt, evidence);
+    if (conversion) check(!evidence.has(meeting.evidenceKey) && same(meeting, (await read(conversion.readMeeting)).value));
     check(same(closure, (await read(readClosure)).value)
       && same(before, await matchedLedger(options, ledger, activation, closure, clock))
       && await isCurrentOfficeSnapshot(office) && same(approved, await audience()));
+    if (conversion) {
+      const { clientId, locationKey, crmAccountId, crmDealId, billingOrganizationId } = conversion.owner;
+      const { evidenceKey, reviewedAtMs } = meeting;
+      const verifiedAtMs = Math.max(history.settledAt, history.returnCheck.observedAt);
+      check(verifiedAtMs <= reviewedAtMs);
+      // Use durable facts only. Refreshing a permission or reading the same
+      // closed test again cannot give it a different commercial identity.
+      const closeoutRef = createHash('sha256').update(JSON.stringify(['pilot-closeout/1', plan.journeyRef,
+        plan.dealRef, signedRef, binding.activationRef, reportRef, office.periodId, office.version,
+        history.stoppedAt, history.settledAt, history.restoredAt, history.returnCheck.callRef,
+        history.returnCheck.observedAt, history.returnCheck.outcome])).digest('hex');
+      return { reviewedTest: Object.freeze({ source: 'independent_readback', clientId, locationKey, crmAccountId,
+        crmDealId, billingOrganizationId, testRef: plan.journeyRef, closeoutRef, evidenceKey,
+        completedAtMs: history.stoppedAt, verifiedAtMs, reviewedAtMs }) };
+    }
     return { ...result, handoffs: totals,
       recommendation: attention.length ? 'gather_more_evidence' : result.recommendation };
   });
 }
 
-module.exports = { reviewPilotCloseout, reviewPilotQueue };
+module.exports = { reviewPilotCloseout, reviewPilotConversion, reviewPilotQueue };

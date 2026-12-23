@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { fixture } = require('../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-commercial-v2');
 const { input, january } = require('../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-usage-allowance');
 const { month, owner } = require('../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-billing-review');
@@ -36,9 +37,20 @@ function launchFixture(options = {}) {
     const start = firstPeriod.startMs;
     const reviewed = options.entryKind === 'reviewed_free_test';
     const entry = { scope: { ...scope }, kind: options.entryKind ?? 'direct_paid', evidenceKey: 'entry_' + tag,
-      ...(reviewed ? { testStatus: 'completed', completedAtMs: start - 5, reviewedAtMs: start - 4 }
+      ...(reviewed ? { testStatus: 'completed', completedAtMs: start - 90000, reviewedAtMs: start - 4500 }
         : { approvedAtMs: start - 4 }) };
     batch.snapshot.entry = entry;
+    if (reviewed) {
+      const { clientId, locationKey, crmAccountId, crmDealId, billingOrganizationId } = scope;
+      const key = name => createHash('sha256').update(name + '/' + tag).digest('hex');
+      const second = ms => new Date(ms - ms % 1000).toISOString();
+      Object.assign(batch.snapshot.crm.deal, { Test_Status: 'Completed',
+        Test_End_At: second(entry.completedAtMs), Results_Review_At: second(entry.reviewedAtMs) });
+      batch.snapshot.reviewedTest = { source: 'independent_readback',
+        clientId, locationKey, crmAccountId, crmDealId, billingOrganizationId,
+        testRef: key('test'), closeoutRef: key('closure'), evidenceKey: entry.evidenceKey,
+        completedAtMs: entry.completedAtMs, verifiedAtMs: start - 30000, reviewedAtMs: entry.reviewedAtMs };
+    }
     Object.assign(service, { startedAtMs: start, acceptedAtMs: start - 1, origin: entry.kind,
       paidAcceptanceId: 'accepted_' + tag,
       entryEvidenceKey: entry.evidenceKey });

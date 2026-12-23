@@ -381,6 +381,10 @@ class DevelopmentBuildTests(unittest.TestCase):
 
     def test_private_text_does_not_ship_to_the_operator_settlement_or_mail(self):
         authority = {"direct-voice/conversation-archive.js", "direct-voice/conversation-text.js"}
+        reviewers = {"scripts/review-direct-conversation.js", "scripts/qualified-conversation-review.js",
+                     "scripts/qualified-conversation-retention.js"}
+        live = (builder.RUNTIME / "direct-voice/live-sources.txt").read_text(encoding="ascii").splitlines()
+        self.assertTrue(reviewers.isdisjoint(live))
         for role in (*AUTHORITY_TARGETS, "demo_direct_operator", "demo_direct_probe",
                      "demo_direct_settle", "demo_direct_arrival"):
             with self.subTest(worker=role):
@@ -388,7 +392,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                          else builder.source_files(worker=role))
                 self.assertEqual(authority.intersection(files), authority if role in AUTHORITY_TARGETS else set())
                 self.assertNotIn("direct-voice/conversation-capture.js", files)
-                self.assertNotIn("scripts/review-direct-conversation.js", files)
+                self.assertTrue(reviewers.isdisjoint(files))
 
     def test_direct_authority_refuses_dependency_drift_and_checks_the_sdk(self):
         target = "demo_direct_carrier"

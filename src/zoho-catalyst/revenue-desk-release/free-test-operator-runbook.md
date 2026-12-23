@@ -56,6 +56,25 @@ Confirm the backup and where an unserved caller can go without a loop.
 Keep the proposal separate from Form 1, signed scope and activation.
 Stop if any reader, form, route or report cannot support the exact choice.
 
+**Compare the signed setup before staging.** Re-enter the agreed choices
+separately from the iPad discussion. Use [reviewPilotStaging](lib/pilot-intake.js)
+with fresh permission evidence. A missing match keeps setup on hold.
+
+1. Compare `operatorSummary` with the signed choices. Check the schedule,
+   priority, daytime and on-call conditions and timers, custom start days
+   and hours, and any acknowledgment for answering first around the clock.
+   Check both roles, review deadline, optional alert and caller fallback.
+   Verify the two people and all destinations in the private setup. The
+   summary omits their identities. Confirm the Results Review recipient
+   separately from the alert inbox.
+2. Read `window` and `permissionExpiresAt` in the shop’s `timeZone`.
+   If `permissionEndsInsideWindow` is true, the observed permission ends
+   before the signed window closes. For example, an 8:00–9:00 window
+   stays unchanged when permission ends at 8:15. That permission cannot
+   cover a start at 8:15 or later.
+3. Keep routing off. A match grants no authority. Obtain separate approval
+   and check fresh permission at the actual start within the signed window.
+
 An accepted repeat or spam call consumes one connection. An event replay consumes none. Link the same
 issue to one request after verification, preserve corrections and show the
 owner, backup, due time and next step. Keep unknown outcomes visible in the

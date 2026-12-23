@@ -5,7 +5,8 @@ const { isDeepStrictEqual: same } = require('node:util');
 const { validEntry, validReviewOwner, evidenceKey, timestamp } = require('../../crm-billing-orchestrator/tools/billing-review-scope');
 const { deriveUsagePolicyReviewContractV2 } = require('../../crm-billing-orchestrator/tools/preview-usage-period');
 const { reconcileBillingLink } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/billing-link-reconciliation');
-const { disabled, exact, Hold, requireEvidence: check } = require('./carrier-evidence');
+const { reportCrmPatchMatches } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
+const { disabled, exact, reference, Hold, requireEvidence: check } = require('./carrier-evidence');
 
 const offline = { ...disabled, automaticBilling: false, paidExecutionEligible: false,
   providerApproval: 'unverified', setupEligibility: 'independent_history_required', resubmit: false };
@@ -81,6 +82,45 @@ function confirmProjection(batch, scope, terms, setupMinor) {
         && row.referenceId === mapping.subscriptionReference, 'subscription_conflict');
     }
   }
+}
+
+function matchesCrmTime(value, ms) {
+  // Reuse the report reader's time-zone and calendar checks for both
+  // DateTime fields. Only the exact instant or its CRM projection is valid.
+  const instant = typeof value === 'string' ? Date.parse(value) : NaN;
+  return (instant === ms || instant === ms - ms % 1000)
+    && reportCrmPatchMatches({ Test_End_At: value }, { Test_End_At: new Date(ms).toISOString() });
+}
+
+// Compare the independently confirmed Results Review with the original
+// CRM projection. A label on the service or agreement alone cannot turn
+// a live, rolled-back or unreviewed test into a paid entry.
+function checkConversion(snapshot, scope, required) {
+  const { entry, crm: { deal }, reviewedTest } = snapshot;
+  if (entry.kind === 'direct_paid') {
+    // A separate direct qualification can skip the test. Relabeling the
+    // same Deal cannot bypass the closeout of a test that already started.
+    check(!Object.hasOwn(snapshot, 'reviewedTest')
+      && (!Object.hasOwn(deal, 'Test_Status') || [null, 'Not Started'].includes(deal.Test_Status))
+      && ['Test_Start_At', 'Test_End_At', 'Results_Review_At'].every(k => !Object.hasOwn(deal, k) || deal[k] === null),
+    'entry_conflict');
+    return null;
+  }
+  const { completedAtMs, reviewedAtMs, evidenceKey } = entry;
+  const projected = ['Test_Status', 'Test_End_At', 'Results_Review_At'].some(k => Object.hasOwn(deal, k));
+  if (required || projected) {
+    check(deal.Test_Status === 'Completed' && matchesCrmTime(deal.Test_End_At, completedAtMs)
+      && matchesCrmTime(deal.Results_Review_At, reviewedAtMs), 'test_review_unverified');
+  }
+  if (!required && !Object.hasOwn(snapshot, 'reviewedTest')) return null;
+  const { clientId, locationKey, crmAccountId, crmDealId, billingOrganizationId } = scope;
+  const { testRef, closeoutRef, verifiedAtMs } = reviewedTest ?? {};
+  const expected = { source: 'independent_readback', clientId, locationKey, crmAccountId, crmDealId,
+    billingOrganizationId, testRef, closeoutRef, evidenceKey, completedAtMs, verifiedAtMs, reviewedAtMs };
+  check(reference(testRef) && reference(closeoutRef) && new Set([testRef, closeoutRef, evidenceKey]).size === 3
+    && timestamp(verifiedAtMs) && completedAtMs < verifiedAtMs && verifiedAtMs <= reviewedAtMs
+    && exact(reviewedTest, Object.keys(expected)) && same(reviewedTest, expected), 'test_review_unverified');
+  return expected;
 }
 
 // Verify the historical relationship independently of the proposed setup.
@@ -160,9 +200,11 @@ function acceptedTerms(service, terms) {
 }
 
 const detailFields = ['accepted_terms', 'setup_kind', 'setup_decision', 'pair', 'deployment', 'paid_acceptance'];
-const receiptFields = ['subscription', 'organization', 'policy', 'business', 'client', 'customer',
+const priorReceiptFields = ['subscription', 'organization', 'policy', 'business', 'client', 'customer',
   'location', 'activation', 'reference', 'deal', 'decision', 'line', 'quote', 'included_for',
   'binding', 'approval', 'amount', 'observed_ms', 'decision_ms', ...detailFields];
+const conversionFields = ['entry_evidence', 'test_ref', 'closeout_ref', 'verified_ms'];
+const receiptFields = [...priorReceiptFields, ...conversionFields];
 
 /** Private synthetic review. One shared ledger serializes confirmed setup
  * decisions across all businesses. No counter is derived from contact,
@@ -185,16 +227,20 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
     included_for TEXT UNIQUE, binding TEXT NOT NULL, approval TEXT NOT NULL, amount INTEGER NOT NULL,
     observed_ms INTEGER NOT NULL, agreement TEXT UNIQUE NOT NULL, decision_ms INTEGER NOT NULL,
     accepted_terms TEXT NOT NULL, setup_kind TEXT NOT NULL, setup_decision TEXT NOT NULL, pair TEXT NOT NULL,
-    deployment TEXT UNIQUE NOT NULL, paid_acceptance TEXT UNIQUE NOT NULL
+    deployment TEXT UNIQUE NOT NULL, paid_acceptance TEXT UNIQUE NOT NULL, entry_evidence TEXT UNIQUE NOT NULL,
+    test_ref TEXT UNIQUE, closeout_ref TEXT UNIQUE, verified_ms INTEGER
   ) STRICT`);
   // Never backfill amounts, scope or decision timing from a later catalog.
-  // Keep both prior receipt formats read-only. A partial change is ambiguous.
+  // Keep prior receipt formats read-only. A partial change is ambiguous.
   const columns = db.prepare('PRAGMA table_info(launch_agreements)').all().map(column => column.name);
   const timed = columns.includes('decision_ms');
   const detailed = timed && detailFields.every(field => columns.includes(field));
+  const entryBound = detailed && conversionFields.every(field => columns.includes(field));
 
   function receipt(row) {
-    if (detailed) return digest('launch-agreement-v3', ...receiptFields.map(field => row[field]));
+    if (entryBound) return digest('launch-agreement-v4', ...receiptFields.map(field => row[field]));
+    check(!conversionFields.some(field => columns.includes(field)), 'setup_history_unverified');
+    if (detailed) return digest('launch-agreement-v3', ...priorReceiptFields.map(field => row[field]));
     check(!detailFields.some(field => columns.includes(field)), 'setup_history_unverified');
     return timed ? digest(row.binding, row.approval, policy, row.amount, row.decision_ms)
       : digest(row.binding, row.approval, policy, row.amount);
@@ -210,11 +256,23 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
       && row.agreement === receipt(row);
   }
 
-  function includedSetup(setup) {
-    check(detailed, 'setup_history_unverified');
+  function entryHistory(origins, decisions) {
+    check(entryBound, 'setup_history_unverified');
     // Filtering on the marker could hide a prior award if it went missing.
     const history = db.prepare('SELECT * FROM launch_agreements WHERE organization=?').all(org);
     check(history.every(validSetupReceipt), 'setup_history_unverified');
+    // A qualification or Results Review belongs to one location. A matching
+    // timestamp or a later paid acceptance cannot transfer that decision.
+    check(origins.every(id => !decisions.has(id)), 'entry_conflict');
+    for (const row of history) {
+      const prior = [row.entry_evidence, row.test_ref, row.closeout_ref];
+      const used = [...prior, row.decision, row.quote, row.paid_acceptance, row.activation, row.subscription];
+      check(!prior.some(id => decisions.has(id)) && !origins.some(id => used.includes(id)), 'entry_conflict');
+    }
+    return history;
+  }
+
+  function includedSetup(setup, history) {
     const awards = history.filter(row => row.amount === 0);
     check(awards.length <= includedBusinesses, 'setup_history_unverified');
     const existing = history.filter(row => row.business === business);
@@ -240,6 +298,11 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
       service.activationReference, service.subscriptionKey]).size === 4, 'acceptance_unverified');
     const accepted = acceptedTerms(service, terms);
     const subscription = key(service.subscriptionKey);
+    const entry = key(service.entryEvidenceKey);
+    const conversion = checkConversion(batch.snapshot, scope, entryBound);
+    const test = conversion ? key(conversion.testRef) : null;
+    const closeout = conversion ? key(conversion.closeoutRef) : null;
+    const verified = conversion?.verifiedAtMs ?? null;
     const lookup = db.prepare('SELECT * FROM launch_agreements WHERE subscription=?');
     const prior = lookup.get(subscription);
     check(prior || accepting, 'agreement_unverified');
@@ -259,7 +322,10 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
            OR (business=? AND (client<>? OR customer<>?)))`)
           .get(org, policy, client, customer, business, business, client, customer),
         'policy_or_business_conflict');
-        const included = includedSetup(setup);
+        const decisions = new Set([key(paid), key(setup.decisionRef), key(service.activationReference), subscription]);
+        if (setup.quoteRef !== null) decisions.add(key(setup.quoteRef));
+        const history = entryHistory(conversion ? [entry, test, closeout] : [entry], decisions);
+        const included = includedSetup(setup, history);
         const { decision, amountMinor, quoteRef } = setup;
         if (included) check(decision === 'included' && amountMinor === 0 && quoteRef === null, 'setup_decision_required');
         else if (decision === 'quoted') check(evidenceKey(quoteRef) && amountMinor > 0, 'quote_unverified');
@@ -268,7 +334,8 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
         // Mirror the monthly ledger's deployment owner. A different deal
         // or location cannot take an award under another installation.
         const row = { subscription, organization: org, policy, business, client, customer,
-          deployment: key(scope.deploymentId), paid_acceptance: key(paid),
+          deployment: key(scope.deploymentId), paid_acceptance: key(paid), entry_evidence: entry,
+          test_ref: test, closeout_ref: closeout, verified_ms: verified,
           location: digest(business, scope.locationKey), activation: key(service.activationReference),
           reference: key(batch.mapping.subscriptionReference), deal: key(scope.crmDealId), decision: key(setup.decisionRef),
           line: key(setup.lineRef), quote: quoteRef && key(quoteRef), included_for: included ? business : null,
@@ -282,6 +349,8 @@ function createLaunchAgreementReview({ db, scope: owner, policyRef, includedBusi
     }
     const saved = prior ?? lookup.get(subscription);
     check(saved && saved.business === business && saved.binding === binding && validSetupReceipt(saved)
+      && (!entryBound || (saved.entry_evidence === entry && saved.test_ref === test
+        && saved.closeout_ref === closeout && saved.verified_ms === verified))
       && (!detailed || (saved.accepted_terms === accepted && saved.paid_acceptance === key(paid))),
       'agreement_unverified');
     return Object.freeze({ ...offline, status: 'verified', agreementRef: saved.agreement,

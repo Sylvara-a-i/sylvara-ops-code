@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const guard = require('./helpers/offline-guard').installOfflineGuard();
 const { verifyPilotIntake, reviewPilotStaging } = require('../lib/pilot-intake');
+const { customTestWeek } = require('../lib/pilot-plan');
 const { isPilotActivation, reviewPilotActivation } = require('../lib/pilot-activation');
 const { rehearsal } = require('./helpers/pilot-activation');
 const { proposal, ref, answering } = require('./helpers/pilot-coverage');
@@ -31,11 +32,17 @@ test('future approval can be checked before inactive staging without fabricating
   const before = structuredClone(record);
   const result = check();
   assert.deepEqual(result, { status: 'intake_matched', routeRef: f.plan.routeRef,
-    reviewedAt: context.reviewedAt, window, liveAuthority: false });
+    reviewedAt: context.reviewedAt, window, liveAuthority: false,
+    operatorSummary: { schedule: 'After hours + overflow', priority: 'sylvara_first',
+      staff: { trigger: 'no_answer', ring: '20 seconds' }, onCall: null, custom: null, warning: null,
+      ownerRole: 'Dispatcher', backupRole: 'Office manager', due: 'Within 30 staffed minutes',
+      notify: true, fallback: 'Person, then voicemail', timeZone: 'America/Chicago',
+      permissionExpiresAt: intake.permission.validUntil, permissionEndsInsideWindow: false } });
   assert.deepEqual(record, before);
   assert.ok(Object.isFrozen(result) && Object.isFrozen(result.window));
   assert.notEqual(result.window, window);
   assert.equal(isPilotActivation(result, f.plan), false);
+  assert.equal(isPilotActivation(result.operatorSummary, f.plan), false);
   assert.equal(reviewPilotActivation(f.plan, record, f.context), null);
   assert.ok(f.review());
 });
@@ -56,13 +63,69 @@ for (const [mode, priorities] of Object.entries(policy.choices)) for (const prio
     const input = proposal(mode);
     input.answering = answering(mode, priority, 'either', 'busy');
     const { f, record, check } = example(input);
-    assert.equal(check().routeRef, f.plan.routeRef);
+    const { routeRef, operatorSummary: summary } = check();
+    assert.equal(routeRef, f.plan.routeRef);
+    const { choice } = record.intake.submission;
+    for (const key of ['schedule', 'priority', 'staff', 'onCall', 'custom', 'warning', 'due', 'notify', 'fallback']) {
+      assert.deepEqual(summary[key], choice[key]);
+    }
+    assert.ok(Object.isFrozen(summary));
+    for (const key of ['staff', 'onCall', 'custom']) {
+      if (!summary[key]) continue;
+      assert.ok(Object.isFrozen(summary[key]));
+      assert.notEqual(summary[key], choice[key]);
+      assert.notEqual(summary[key], record.intake.confirmation.choice[key]);
+    }
     for (const row of [record.intake.confirmation, record.intake.submission]) {
       row.choice.priority = priority === 'first' ? 'team_first' : 'sylvara_first';
     }
     assert.equal(check(), null);
   });
 }
+
+test('the operator can distinguish two timers without receiving staff, line or recipient identities', () => {
+  const input = proposal();
+  input.answering = answering(input.coverageMode, 'unanswered', 'either', 'no_answer');
+  input.answering.onCall.ringSeconds = 25;
+  Object.assign(input.followUp, { deadline: 'staffed_60', fallback: 'human', voicemailRef: null });
+  const { record, check } = example(input);
+  const { confirmation, submission } = record.intake;
+  confirmation.choice.backup.role = submission.choice.backup.role = 'Dispatcher';
+  const { operatorSummary: summary } = check();
+  assert.deepEqual(summary.staff, { trigger: 'either', ring: '20 seconds' });
+  assert.deepEqual(summary.onCall, { trigger: 'no_answer', ring: '25 seconds' });
+  assert.equal(summary.ownerRole, 'Dispatcher');
+  assert.equal(summary.backupRole, 'Dispatcher');
+  assert.equal(summary.due, 'Within one staffed hour');
+  assert.equal(summary.fallback, 'A person');
+  assert.doesNotMatch(JSON.stringify(summary), /[a-f0-9]{64}|"primary"|"backup"|"id"|shop-A|location-A/);
+  submission.choice.backup.role = 'Owner';
+  assert.equal(check(), null);
+  assert.equal(summary.backupRole, 'Dispatcher');
+  submission.choice.backup.role = confirmation.choice.backup.role = 'Unverified';
+  assert.equal(check(), null);
+});
+
+test('overnight start days, alert choice and deadline remain detached from the signed inputs', () => {
+  const input = proposal('CustomHours');
+  input.customHours.weeklyHours = customTestWeek(['Sunday', 'Monday'], '22:00', '01:00');
+  Object.assign(input.followUp, { deadline: 'next_opening', inboxRef: null, fallback: 'voicemail', humanRef: null });
+  const { record, check } = example(input);
+  const { confirmation, submission } = record.intake;
+  for (const row of [confirmation, submission]) {
+    row.choice.custom = { days: ['Sun', 'Mon'], from: '22:00', until: '01:00' };
+  }
+  const { operatorSummary: summary } = check();
+  assert.deepEqual(summary.custom, submission.choice.custom);
+  assert.ok(Object.isFrozen(summary.custom.days));
+  assert.equal(summary.due, 'Next opening');
+  assert.equal(summary.notify, false);
+  assert.equal(summary.fallback, 'Voicemail');
+  confirmation.choice.custom.days.pop();
+  submission.choice.custom.days.shift();
+  assert.equal(check(), null);
+  assert.deepEqual(summary.custom.days, ['Sun', 'Mon']);
+});
 
 test('the independent permission read must fall within this bounded review', () => {
   const { record, context, check } = example();
@@ -87,14 +150,22 @@ test('permission and the signed shop window must still overlap, with exclusive e
   permission.validUntil = from;
   assert.equal(check(), null);
   permission.validUntil++;
-  assert.ok(check());
+  const partial = check();
+  assert.deepEqual(partial.window, confirmation.window);
+  assert.equal(partial.operatorSummary.permissionExpiresAt, from + 1);
+  assert.equal(partial.operatorSummary.permissionEndsInsideWindow, true);
+  assert.equal(partial.liveAuthority, false);
   function reviewAt(t) {
     context.readStartedAt = permission.observedAt = context.reviewedAt = t;
     return check();
   }
   assert.ok(reviewAt(from));
   assert.equal(reviewAt(from + 1), null);
+  permission.validUntil = until;
+  assert.equal(check().operatorSummary.permissionEndsInsideWindow, false);
   permission.validUntil = until + 1;
+  assert.equal(check().operatorSummary.permissionExpiresAt, until + 1);
+  assert.equal(partial.operatorSummary.permissionExpiresAt, from + 1);
   assert.ok(reviewAt(until - 1));
   assert.equal(reviewAt(until), null);
   confirmation.window.until = submission.window.until = from;
@@ -117,6 +188,8 @@ test('a copied plan, foreign record, historical receipt or mismatched audience c
     i => { i.permission.status = 'revoked'; }, i => { i.permission.signerRef = ref(88); },
     i => { i.confirmation.source = 'tablet_suggestion'; }, i => { i.submission.source = 'form_2'; },
     i => { i.creation.signatureAtCreation = false; }, i => { i.submission.window.from--; },
+    i => { i.confirmation.choice.due = i.submission.choice.due = 'Within one staffed hour'; },
+    i => { i.confirmation.choice.notify = i.submission.choice.notify = false; },
     i => { i.submission.choice = i.confirmation.choice; }, i => { i.submission.setup.followUp.ownerId = 'other'; },
   ]) {
     const copy = structuredClone(record);
