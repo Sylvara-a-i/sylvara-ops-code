@@ -9,7 +9,7 @@ const development = Object.freeze({ companyId: 'shop-A', locationId: 'location-A
 // A complete fictional read of the source system and its separate office audit trail.
 // No changes or bookings are inferred by the projection from caller-supplied data.
 function officeFixture({ scope = development, now = () => THURSDAY, ownerId = 'dispatcher',
-  backupOwnerId = 'supervisor', requestId = 'drain-A', periodId = 'period-A' } = {}) {
+  backupOwnerId = 'supervisor', requestId = 'drain-A', periodId = 'period-A', callSource = 'reviewed' } = {}) {
   const initial = now();
   const authority = () => ({ scope, periodId, access: 'approved', observedAt: now(), validUntil: now() + 60000 });
   const source = { ...authority(), complete: true, startAt: initial - 86400000, endAt: initial + 6 * 86400000,
@@ -46,9 +46,16 @@ function officeFixture({ scope = development, now = () => THURSDAY, ownerId = 'd
 
   const readOffice = async () => ({ ...source, observedAt: now(), validUntil: now() + 60000 });
   const readApprovedChanges = async () => ({ ...authority(), changes });
-  const config = { scope, now, readOffice, readApprovedChanges };
+  const config = { scope, now, callSource, readOffice, readApprovedChanges };
   return { source, call, adjust, changes, config, readOffice, readApprovedChanges,
     ...createOfficeFollowThrough(config) };
 }
 
-module.exports = { officeFixture, THURSDAY, development };
+function canonical({ category, ...row }, analysis, nonService = null) {
+  return { ...row, analysis, nonService };
+}
+
+const nonRequest = Object.freeze({ outcome: 'spam', customerType: 'new', requestKind: 'unknown',
+  urgency: 'routine', configuredAnalysisComplete: true, sensitiveDataMinimized: false,
+  officeFollowUpRequired: false, callbackNumberConfirmed: false, bookableOpportunity: false });
+module.exports = { officeFixture, THURSDAY, development, canonical, nonRequest };

@@ -5,7 +5,7 @@ const { createReconciledReportFixture } = require(
   '../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/reconciled-report-fixture');
 const { loadDeployment } = require('../../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/runtime-service');
 const { sha256, canonicalJson } = require('../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
-const { officeFixture } = require('./office-follow-through');
+const { officeFixture, canonical } = require('./office-follow-through');
 const { classifyOfficeCall } = require('../../lib/office-follow-through');
 
 const key = value => sha256('fictional-office-' + value);
@@ -43,7 +43,7 @@ async function assistedOfficeJourney(mode = 'elapsed') {
   assert.equal(d.STOP_REASON, count ? 'call_limit_reached' : 'seven_day_limit_reached');
   const scope = { companyId: identity.clientId, locationId: 'fictional-primary',
     environment: config.environment, profile: 'free_test' };
-  const f = officeFixture({ scope, periodId: d.DEPLOYMENT_KEY, now });
+  const f = officeFixture({ scope, periodId: d.DEPLOYMENT_KEY, now, callSource: 'canonical' });
   const { source } = f;
   Object.assign(source, { startAt: Date.parse(d.ACTUAL_START_AT), endAt: Date.parse(d.STOPPED_AT),
     lineRef: activation.bindingId, scheduleRef: d.CONFIGURATION_VERSION, calls: [] });
@@ -53,20 +53,20 @@ async function assistedOfficeJourney(mode = 'elapsed') {
     assert.equal(call.coverageTrigger, 'AfterHours');
     const { outcome, customerType, requestKind, urgency, sensitiveDataMinimized, officeFollowUpRequired,
       configuredAnalysisComplete, callbackNumberConfirmed, bookableOpportunity } = call;
-    const category = classifyOfficeCall({ outcome, customerType, requestKind, urgency,
-      sensitiveDataMinimized, officeFollowUpRequired, configuredAnalysisComplete,
-      callbackNumberConfirmed, bookableOpportunity });
+    const analysis = { outcome, customerType, requestKind, urgency, sensitiveDataMinimized,
+      officeFollowUpRequired, configuredAnalysisComplete, callbackNumberConfirmed, bookableOpportunity };
+    const category = classifyOfficeCall(analysis);
     assert.equal(outcome, fact.OUTCOME);
     const demand = category === 'service_request';
-    const kind = demand ? (source.calls.some(row => row.category === 'service_request') ? 'repeat' : 'new_request')
+    const kind = demand ? (source.calls.some(row => row.details?.intent === 'service') ? 'repeat' : 'new_request')
       : fact.OUTCOME === 'existing_customer' ? 'existing_update' : 'spam';
     assert.equal(category, demand ? 'service_request' : kind === 'existing_update' ? 'existing_job' : 'likely_spam');
     const detail = demand ? { contactRef: contact(call.callbackNumber) } : {
       issueRef: 'existing-issue', requestId: 'update', jobRef: 'existing', reason: 'arrival_question',
       contactRef: null, contactStatus: 'unknown' };
     if (demand) assert.equal(call.callbackNumberConfirmed, true);
-    source.calls.push(f.call(fact.CALL_KEY, category, detail, {
-      connectedAt: Date.parse(fact.STARTED_AT), connectedMs: fact.DURATION_MILLISECONDS }));
+    source.calls.push(canonical(f.call(fact.CALL_KEY, category, detail, {
+      connectedAt: Date.parse(fact.STARTED_AT), connectedMs: fact.DURATION_MILLISECONDS }), analysis));
     return { callKey: fact.CALL_KEY, sourceVersion, kind, intentReference: key('intent-' + fact.CALL_KEY),
       requestKind: call.requestKind, groupKey: demand ? key('drain') : null,
       callbackRequested: kind === 'new_request' || kind === 'existing_update' };

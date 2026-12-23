@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { installOfflineGuard } = require('./helpers/offline-guard');
 const guard = installOfflineGuard();
 const { createOfficeFollowThrough, isOfficeSnapshot } = require('../lib/office-follow-through');
-const { officeFixture, THURSDAY, development } = require('./helpers/office-follow-through');
+const { officeFixture, THURSDAY, development, canonical, nonRequest } = require('./helpers/office-follow-through');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
 const held = /Office evidence requires review/;
@@ -312,11 +312,80 @@ test('access and source are rechecked across a correction read, including expiry
   } }), held);
 });
 
+test('an unchanged source cannot outlive a managed deadline during independent readback', async () => {
+  let at = THURSDAY;
+  const now = () => at;
+  const f = officeFixture({ scope: paid, now });
+  const first = f.source.calls[0];
+  first.details.backupAt = at + 30;
+  let advance = 0;
+  const reader = createOfficeFollowThrough({ ...f.config, readOffice: async () => {
+    const row = await f.readOffice();
+    at += advance;
+    return row;
+  } });
+  const snapshot = await reader.snapshot();
+  advance = 15;
+  assert.equal(await reader.isCurrent(snapshot, first.details.backupAt), true);
+  assert.equal(await reader.isCurrent(snapshot, first.details.backupAt), false);
+  assert.equal(await reader.isCurrent(snapshot), true);
+  assert.equal(await reader.isCurrent(snapshot, 'never'), false);
+});
+
+test('the screened office separates spam, repeats, an existing job and uncertainty in both profiles', async () => {
+  for (const scope of [development, paid]) {
+    const f = officeFixture({ scope, callSource: 'canonical' });
+    const work = { ...nonRequest, outcome: 'potential_job', requestKind: 'new_service_request',
+      officeFollowUpRequired: true, callbackNumberConfirmed: true, bookableOpportunity: true };
+    const ongoing = { ...work, customerType: 'existing', outcome: 'existing_customer',
+      requestKind: 'existing_job_follow_up', bookableOpportunity: false };
+    const first = canonical(f.source.calls[0], work);
+    const pending = f.call('review', 'uncertain', { requestId: 'review', issueRef: 'review' });
+    const flagged = tag => canonical(f.call(tag, 'likely_spam'), nonRequest, tag);
+    f.source.calls = [first, canonical(f.call('repeat'), work),
+      canonical(f.call('existing', 'existing_job', { requestId: 'existing', issueRef: 'existing',
+        jobRef: 'job', reason: 'arrival_question' }), ongoing),
+      canonical(f.call('spam', 'likely_spam'), nonRequest), flagged('wrong_number'), flagged('sales_pitch'),
+      canonical(pending, { ...nonRequest, callbackNumberConfirmed: true }, 'sales_pitch'), structuredClone(first)];
+    const before = await f.snapshot();
+    assert.equal(before.calls.length, 7);
+    assert.equal(before.calls.reduce((sum, call) => sum + call.connectedMs, 0), 315000);
+    assert.equal(before.callbacks.length, 1);
+    assert.deepEqual(before.callbacks[0].callIds, ['first', 'repeat']);
+    assert.equal(before.existingJobs[0].jobRef, 'job');
+    assert.equal(before.existingJobs[0].arrivalTime, null);
+    assert.deepEqual(before.flagged.map(c => c.category).sort(), ['likely_spam', 'sales_pitch', 'wrong_number']);
+    assert.deepEqual(before.unresolved.map(r => r.requestId), ['review']);
+    assert.equal(JSON.stringify(before).includes('configuredAnalysisComplete'), false);
+    assert.equal(Object.hasOwn(first, 'category'), false);
+    f.source.calls[6].analysis = null;
+    assert.equal(await f.isCurrent(before), false);
+    assert.equal((await f.snapshot()).unresolved[0].backupOwnerId, 'supervisor');
+  }
+});
+
+test('a tag cannot erase a review, replace a missing source or smuggle extra fields into the office history', async () => {
+  const f = officeFixture({ callSource: 'canonical' });
+  const call = f.call('question', 'uncertain');
+  const row = canonical(call, nonRequest);
+  f.source.calls = [row];
+  assert.equal((await f.snapshot()).unresolved[0].requestId, call.details.requestId);
+  for (const patch of [{ category: 'likely_spam' }, { nonService: 'new_work' },
+    { analysis: { ...nonRequest, note: 'extra' } }, { analysis: { ...nonRequest, customerType: 'other' } },
+    { details: null, analysis: null }, { details: null, analysis: { ...nonRequest, urgency: 'urgent' } }]) {
+    f.source.calls = [{ ...row, ...patch }];
+    await assert.rejects(f.snapshot(), held);
+  }
+  f.source.calls = [call];
+  await assert.rejects(f.snapshot(), held);
+  assert.throws(() => createOfficeFollowThrough({ ...f.config, callSource: 'caller' }));
+  f.source.calls = [row];
+  await assert.rejects(createOfficeFollowThrough({ ...f.config, callSource: 'reviewed' }).snapshot(), held);
+});
+
 test('only consistent non-service evidence can remove a call from the actionable group', () => {
   const { classifyOfficeCall } = require('../lib/office-follow-through');
-  const call = { outcome: 'spam', customerType: 'new', requestKind: 'unknown', urgency: 'routine',
-    configuredAnalysisComplete: true, sensitiveDataMinimized: false, officeFollowUpRequired: false,
-    callbackNumberConfirmed: false, bookableOpportunity: false };
+  const call = nonRequest;
   assert.equal(classifyOfficeCall(call), 'likely_spam');
   for (const tag of ['sales_pitch', 'wrong_number']) assert.equal(classifyOfficeCall(call, tag), tag);
   for (const patch of [{ outcome: 'unresolved' }, { officeFollowUpRequired: true },

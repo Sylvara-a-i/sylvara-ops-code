@@ -5,19 +5,22 @@ const assert = require('node:assert/strict');
 const { installOfflineGuard } = require('./helpers/offline-guard');
 const guard = installOfflineGuard();
 const { createOfficeFollowThrough } = require('../lib/office-follow-through');
-const { officeFixture, THURSDAY, development } = require('./helpers/office-follow-through');
+const { officeFixture, THURSDAY, development, canonical, nonRequest } = require('./helpers/office-follow-through');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
 
-function desk({ flagged = false, scope = development } = {}) {
+function desk({ flagged = false, scope = development, callSource = 'reviewed' } = {}) {
   let at = THURSDAY;
-  const f = officeFixture({ scope, now: () => at });
+  const f = officeFixture({ scope, callSource, now: () => at });
   const { source, changes } = f;
   const [first] = source.calls;
   const { periodId } = source;
   const kind = flagged ? 'flagged_call' : 'request';
   const id = flagged ? first.callId : first.details.requestId;
-  if (flagged) source.calls[0] = f.call(id, 'likely_spam');
+  if (flagged) {
+    const record = f.call(id, 'likely_spam');
+    source.calls[0] = callSource === 'canonical' ? canonical(record, nonRequest, 'wrong_number') : record;
+  }
   const target = { scope, periodId, kind, id };
   const grant = { actorId: 'dispatcher', access: 'office_update', formToken: 'a'.repeat(64) };
   const review = { evidenceId: first.evidenceId, reviewId: 'review-one', category: 'service_request',
@@ -196,6 +199,25 @@ test('unresolved saves or transfers stay with the office and cannot be closed', 
     assert.deepEqual(await f.actions.save(close), { status: 'denied' });
     assert.equal(f.writes.length, 0);
     assert.equal((await f.snapshot()).unresolved.length, 1);
+  }
+});
+
+test('a verified correction preserves the screened call and its connected time exactly once', async () => {
+  for (const profile of ['free_test', 'launch_v1']) {
+    const f = desk({ flagged: true, scope: { ...development, profile }, callSource: 'canonical' });
+    const before = await f.snapshot();
+    assert.equal(before.flagged[0].category, 'wrong_number');
+    const restore = await command(f, 'restore');
+    assert.equal((await f.actions.save(restore)).status, 'saved');
+    assert.equal((await f.actions.save(restore)).status, 'stale');
+    const after = await f.snapshot();
+    assert.equal(after.flagged.length, 0);
+    assert.equal(after.callbacks.length, 1);
+    assert.equal(after.calls.length, 1);
+    assert.equal(after.calls[0].connectedMs, before.calls[0].connectedMs);
+    assert.deepEqual(after.calls[0].history.map(row => row.action), ['wrong_number', 'service_request']);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.source.calls[0].nonService, 'wrong_number');
   }
 });
 
