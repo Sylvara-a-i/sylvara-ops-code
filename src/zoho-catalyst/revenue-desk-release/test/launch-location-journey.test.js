@@ -25,12 +25,13 @@ async function location(t, companyId, origin, intent, open = appointmentFixture,
   const flow = make();
   const office = officeFixture({ scope: setup.scope, requestId: pair.request.logicalRequestId, now: () => at });
   Object.assign(office.source, { lineRef: setup.coverage.mainRef, scheduleRef: setup.coverage.routeRef });
-  const readBookings = async () => {
-    const current = await flow.reconcile(pair.request);
+  const bookingReader = reader => async () => {
+    const current = await reader.reconcile(pair.request);
     return { scope: setup.scope, periodId: office.source.periodId, access: 'approved',
       observedAt: at, validUntil: at + 30000,
-      bookings: current.outcome === 'booked' || current.calendarOnlyRef ? [current] : [] };
+      bookings: current.outcome === 'booked' || current.calendarOnlyRef || current.reversal ? [current] : [] };
   };
+  const readBookings = bookingReader(flow);
   const view = createOfficeFollowThrough({ ...office.config, readBookings });
   function link(result) {
     at += 100;
@@ -46,7 +47,7 @@ async function location(t, companyId, origin, intent, open = appointmentFixture,
       appointmentRef: job.booking.appointmentId, callId: job.booking.callId,
       operationKey: job.lastChange.operationKey, sourceRevision: job.booking.sourceRevision });
   }
-  return { site, setup, pair, make, flow, view, office, link, readBookings,
+  return { site, setup, pair, make, flow, view, office, link, readBookings, bookingReader,
     advance(ms) { at += ms; pair.clock.now = at; } };
 }
 
@@ -343,6 +344,160 @@ test('the paid drain reaches the closed owner period and keeps its original link
     assert.deepEqual(pair.visit(), visit);
     assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
   }
+});
+
+test('a matching CRM reversal and calendar read survive a corrected repeat without changing another shop', async t => {
+  const peer = await location(t, 'other-company', 'direct_paid', 'service');
+  peer.link(await peer.flow.select(peer.pair.selection(await peer.flow.offer(peer.pair.request))));
+  const untouched = await peer.view.snapshot();
+  for (const action of ['cancelled', 'missed']) {
+    const shop = await location(t, 'first-company', action === 'cancelled' ? 'direct_paid' : 'reviewed_free_test', 'service');
+    const { office, pair, flow, site } = shop;
+    const saved = await flow.select(pair.selection(await flow.offer(pair.request)));
+    shop.link(saved);
+    assert.equal(summarizeOffice(await shop.view.snapshot()).verifiedAiBookings, 1);
+    const correction = office.adjust({ action: 'correct_contact', contactRef: 'corrected' });
+    shop.advance(2000);
+    const repeat = office.call('second', 'service_request', { contactRef: correction.contactRef,
+      sourceRevision: correction.evidenceId }, { connectedAt: pair.clock.now - 1000, connectedMs: 1000 });
+    office.source.calls.push(repeat);
+    if (action === 'missed') shop.advance(saved.endMs - pair.clock.now + 1);
+    const plan = await site.verify();
+    const readBookings = shop.bookingReader(shop.make(plan));
+    const view = createOfficeFollowThrough({ ...office.config, readBookings });
+    const event = office.adjust({ action, source: 'customer_crm', appointmentRef: saved.appointmentId,
+      previous: repeat.evidenceId });
+    const dueAt = pair.clock.now - 1;
+    office.source.calls.push(office.call('unrelated', 'service_request',
+      { requestId: 'unrelated', issueRef: 'other', dueAt }, { connectedAt: dueAt - 60000 }));
+    Object.assign(office.source, { endAt: pair.clock.now, startAt: pair.clock.now - 28 * 86400000 });
+    async function pending() {
+      const snapshot = await view.snapshot();
+      const { summary } = await reviewOfficeShift(plan, snapshot);
+      assert.equal(snapshot.unresolved[0].priorAppointmentRef, saved.appointmentId);
+      assert.deepEqual([summary.verifiedAiBookings, summary.cancelledAppointments, summary.missedAppointments,
+        summary.unverifiedSaves, summary.unknownOutcomes, summary.openCallbacks], [0, 0, 0, 1, 1, 1]);
+    }
+    await pending(); // The CRM audit event cannot override an active pair.
+    pair.editAppointment({ status: action });
+    await pending(); // Calendar only.
+    pair.editJob({ status: action });
+    const after = await view.snapshot();
+    const [task] = after.unresolved;
+    assert.equal(task.contactRef, correction.contactRef);
+    assert.deepEqual(task.callIds, ['first', 'second']);
+    assert.equal(task.priorAppointmentRef, saved.appointmentId);
+    assert.equal(task.appointmentRef, undefined);
+    assert.equal(task.nextStep, 'review');
+    assert.equal(task.bookingStatus, action);
+    const { summary, attention } = await reviewOfficeShift(plan, after);
+    assert.equal(summary[action + 'Appointments'], 1);
+    assert.deepEqual([summary.connectedCalls, summary.eligibleRequests, summary.repeatCalls, summary.bookedByOffice,
+      summary.verifiedAiBookings, summary.unverifiedSaves, summary.unknownOutcomes, summary.openCallbacks,
+      summary.priorVisitsToRecheck, summary.paidJobs, summary.collections], [3, 2, 1, 0, 0, 0, 0, 1, 0, null, null]);
+    assert.ok(attention.some(row => row.requestId === 'unrelated' && row.reviewer === plan.backupOwnerId));
+    assert.ok(!JSON.stringify(summary).includes(saved.appointmentId));
+    office.changes.push(structuredClone(event));
+    office.source.changeIds.push(event.evidenceId);
+    assert.equal((await view.snapshot()).version, after.version);
+    let previous = event.evidenceId;
+    for (const [disposition, state] of [['close', 'closed'], ['reopen', 'open'], ['unknown', 'unknown']]) {
+      previous = office.adjust({ action: disposition, previous }).evidenceId;
+      const updated = await view.snapshot();
+      const item = updated.requests.find(r => r.requestId === task.requestId);
+      assert.equal(item.state, state);
+      assert.equal(item.nextStep, state === 'closed' ? 'none' : 'review');
+      assert.equal(summarizeOffice(updated)[action + 'Appointments'], 1);
+      if (state === 'closed') {
+        assert.deepEqual(updated.unresolved, []);
+        assert.equal((await reviewOfficeShift(plan, updated)).attention.length, 1);
+        office.changes.push(structuredClone(event));
+        office.source.changeIds.push(event.evidenceId);
+        assert.equal((await view.snapshot()).version, updated.version);
+      }
+    }
+    assert.equal((await peer.view.snapshot()).version, untouched.version);
+    pair.editAppointment({ status: 'scheduled' });
+    await pending();
+    assert.equal(await view.isCurrent(after), false);
+    assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+  }
+});
+
+test('a terminal pair cannot stand in for the original CRM event, approval or fresh readback', async t => {
+  const shop = await location(t, 'first-company', 'direct_paid', 'estimate');
+  const { pair, flow, office, view } = shop;
+  const saved = await flow.select(pair.selection(await flow.offer(pair.request)));
+  shop.link(saved);
+  const { booking } = pair.job().data;
+  pair.editAppointment({ status: 'cancelled' });
+  pair.editJob({ status: 'cancelled' });
+  const evidence = await shop.readBookings();
+  const [receipt] = evidence.bookings;
+  assert.equal(receipt.reversal, 'cancelled');
+  assert.equal(isVerifiedBooking(receipt) || isInstalledCalendarOnly(receipt, office.source), false);
+  for (const field of ['slotId', 'startMs', 'endMs', 'crmRecordId', 'appointmentId']) assert.equal(receipt[field], null);
+  const held = async (reader = view) => {
+    const snapshot = await reader.snapshot();
+    const totals = summarizeOffice(snapshot);
+    assert.equal(snapshot.unresolved[0].priorAppointmentRef, saved.appointmentId);
+    assert.deepEqual([totals.verifiedAiBookings, totals.cancelledAppointments, totals.missedAppointments,
+      totals.openCallbacks, totals.unverifiedSaves, totals.unknownOutcomes], [0, 0, 0, 0, 1, 1]);
+  };
+  await held();
+  const event = office.adjust({ action: 'cancelled', source: 'customer_crm', appointmentRef: saved.appointmentId });
+  await held(office); // The history by itself cannot prove a reversal.
+  for (const patch of [{ source: 'customer_fsm' }, { source: 'office' }, { appointmentRef: 'other' },
+    { previous: 'wrong' }, { scope: { ...event.scope, companyId: 'other' } }]) {
+    office.changes[1] = { ...event, ...patch };
+    await assert.rejects(view.snapshot(), /Office evidence/);
+  }
+  office.changes[1] = event;
+  const inject = bookings => createOfficeFollowThrough({ ...office.config, readBookings: async () => ({
+    ...evidence, observedAt: pair.clock.now, bookings }) }).snapshot();
+  await assert.rejects(inject([{ ...receipt }]), /Office evidence/);
+  await assert.rejects(inject([receipt, receipt]), /Office evidence/);
+  shop.advance(1);
+  await assert.rejects(inject([receipt]), /Office evidence/);
+  pair.editJob({ booking: { ...booking, appointmentId: 'other' } });
+  await held();
+  pair.editJob({ booking });
+  assert.equal(summarizeOffice(await view.snapshot()).cancelledAppointments, 1);
+  for (const name of ['readAppointment', 'readJob']) {
+    const original = pair.config.adapter[name];
+    let reads = 0;
+    pair.config.adapter[name] = key => {
+      const rows = original(key);
+      if (++reads === 2) rows[0].data.status = 'scheduled';
+      return rows;
+    };
+    await held(createOfficeFollowThrough({ ...office.config, readBookings: shop.bookingReader(shop.make()) }));
+    assert.equal(reads, 2);
+    pair.config.adapter[name] = original;
+  }
+  shop.site.release.permission = 'withdrawn';
+  await held();
+  shop.site.release.permission = 'current';
+  office.adjust({ action: 'missed', source: 'customer_crm', appointmentRef: saved.appointmentId });
+  await held();
+  assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+});
+
+test('an early missed-visit flag cannot mature into a verified no-show with the passage of time', async t => {
+  const shop = await location(t, 'first-company', 'reviewed_free_test', 'estimate');
+  const { office, pair, flow } = shop;
+  const result = await flow.select(pair.selection(await flow.offer(pair.request)));
+  shop.link(result);
+  pair.editAppointment({ status: 'missed' });
+  pair.editJob({ status: 'missed' });
+  office.adjust({ action: 'missed', source: 'customer_crm', appointmentRef: result.appointmentId });
+  assert.deepEqual((await shop.readBookings()).bookings, []);
+  shop.advance(result.endMs - pair.clock.now + 1);
+  const readBookings = shop.bookingReader(shop.make(await shop.site.verify()));
+  assert.equal((await readBookings()).bookings[0].reversal, 'missed');
+  const view = await createOfficeFollowThrough({ ...office.config, readBookings }).snapshot();
+  assert.equal(summarizeOffice(view).missedAppointments, 0);
+  assert.equal(view.unresolved[0].bookingStatus, 'prior_link');
 });
 
 test('historical visit references need the original CRM save and cannot override a conflicting read', async t => {

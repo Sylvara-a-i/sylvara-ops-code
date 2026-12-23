@@ -10,6 +10,7 @@ const { OUTCOMES, URGENCIES, CUSTOMER_TYPES } =
 const receipts = new WeakMap();
 const flagged = new Set(['likely_spam', 'wrong_number', 'sales_pitch']);
 const inactiveBookings = new Set(['cancelled', 'missed']);
+const dispositions = Object.freeze({ close: 'closed', unknown: 'unknown', reopen: 'open' });
 const categories = new Set(['service_request', 'existing_job', 'uncertain', 'unsuitable', ...flagged]);
 const analysisFields = ['outcome', 'customerType', 'requestKind', 'urgency', 'configuredAnalysisComplete',
   'sensitiveDataMinimized', 'officeFollowUpRequired', 'callbackNumberConfirmed', 'bookableOpportunity'];
@@ -246,6 +247,7 @@ function corrections(source, calls, entries) {
 
 function groupCalls(calls, office) {
   const requests = new Map(), issues = new Map(), attempts = new Set();
+  const failedTransfers = new Map();
   // A repeat can arrive after a staff correction. Replay both histories in
   // order so that the new call cannot invalidate or silently undo the edit.
   const events = calls.map(call => ({ call, at: call.history.at(-1).at, order: call.order })).concat(office);
@@ -283,7 +285,18 @@ function groupCalls(calls, office) {
       request.contactRef = null;
     }
     if (d.transferResult !== 'none') {
-      check(request.transferResult === 'none');
+      // Different calls can have different definite failures. Keep the
+      // latest result and each affected call without settling any pending leg.
+      const failed = ['failed', 'blocked'].includes(d.transferResult);
+      const attemptsForIssue = failedTransfers.get(requestId);
+      check(request.transferResult === 'none' || (failed && attemptsForIssue));
+      if (failed) {
+        const history = attemptsForIssue ?? [];
+        history.push({ callId: call.callId, result: d.transferResult });
+        failedTransfers.set(requestId, history);
+        // Preserve the shape and revision of previously valid snapshots.
+        if (history.length > 1) request.failedTransferCalls = history;
+      }
       request.transferResult = d.transferResult;
       if (d.transferResult === 'pending_readback') {
         check(!attempts.has(d.transferAttemptId));
@@ -338,14 +351,21 @@ function applyChange(r, row) {
     Object.assign(r, { state: 'booked', bookingStatus: 'office', appointmentRef: row.appointmentRef,
       appointmentSource: row.source });
   } else if (inactiveBookings.has(row.action)) {
-    // The original system owns the reversal. Keep its visit identity spent:
-    // neither a cancellation nor a missed visit authorizes a replacement.
-    check(r.bookingStatus === 'office' && row.appointmentRef === r.appointmentRef
-      && row.source === r.appointmentSource);
-    Object.assign(r, { state: row.action, bookingStatus: row.action });
+    if (r.bookingStatus === 'prior_link') {
+      // The CRM event preserves the original operation and visit. Only
+      // independent readback of the pair can settle this history below.
+      check(r.scope.profile === 'launch_v1' && row.source === 'customer_crm'
+        && row.appointmentRef === r.priorAppointmentRef);
+    } else {
+      // The original system owns the reversal. Keep its visit identity spent:
+      // neither a cancellation nor a missed visit authorizes a replacement.
+      check(r.bookingStatus === 'office' && row.appointmentRef === r.appointmentRef
+        && row.source === r.appointmentSource);
+      Object.assign(r, { state: row.action, bookingStatus: row.action });
+    }
   } else {
     check(r.state !== 'booked' && (row.action !== 'reopen' || r.state !== 'open'));
-    r.state = { close: 'closed', unknown: 'unknown', reopen: 'open' }[row.action];
+    r.state = dispositions[row.action];
     if (row.action === 'reopen') r.claimedBy = null;
   }
   r.history.push(audit(row, row.action, row.at));
@@ -400,35 +420,55 @@ function project(requests, at) {
 }
 
 function attachBookings(requests, calls, scope, rows, since, observedAt, source) {
-  const { isVerifiedBooking, isInstalledBooking, isInstalledCalendarOnly } = require('./launch-appointment');
+  const { isVerifiedBooking, isInstalledBooking, isInstalledCalendarOnly, isInstalledReversal } =
+    require('./launch-appointment');
   const byCall = new Map(calls.map(call => [call.callId, call]));
   const seen = new Set();
   let expires = Infinity;
   for (const row of list(rows)) {
     const r = requests.get(row.logicalRequestId);
     const unlinked = isInstalledCalendarOnly(row, source);
-    check((unlinked || (isVerifiedBooking(row) && isInstalledBooking(row, source)))
+    const reversed = isInstalledReversal(row, source);
+    const call = byCall.get(row.callId);
+    const events = r?.history.filter(entry => inactiveBookings.has(entry.action)) ?? [];
+    // A later contact correction must survive a reversal of the original
+    // visit. Never use the old contact to authorize a current booking.
+    const settling = reversed || events.length > 0;
+    const original = settling ? call?.details : r;
+    const visit = reversed ? row.priorAppointmentRef : unlinked ? row.calendarOnlyRef : row.appointmentId;
+    check((reversed || unlinked || (isVerifiedBooking(row) && isInstalledBooking(row, source)
+        && row.crmVerified && row.appointmentVerified))
       && scopeKeys.every(key => scope[key] === row[key])
-      && r && r.bookingOperationKey === row.operationKey && r.ownerId === row.ownerId
+      && r && r.bookingOperationKey === row.operationKey && !seen.has(row.operationKey)
       && r.issueRef === row.issueRef && r.reason === row.serviceCode && r.intent === row.intent
-      && r.sourceRevision === row.sourceRevision
-      && r.contactStatus === 'confirmed' && r.contactRef === row.contactRef
-      && r.backupOwnerId === row.backupOwnerId && !seen.has(row.operationKey)
-      && (unlinked ? id(row.calendarOnlyRef) && !r.priorAppointmentRef
-        : id(row.appointmentId) && row.crmVerified && row.appointmentVerified)
-      && (!r.priorAppointmentRef || (r.priorAppointmentRef === row.appointmentId
+      && original && original.ownerId === row.ownerId && original.backupOwnerId === row.backupOwnerId
+      && original.sourceRevision === row.sourceRevision && original.contactStatus === 'confirmed'
+      && original.contactRef === row.contactRef && id(visit)
+      && (!r.priorAppointmentRef || ((!unlinked || settling) && r.priorAppointmentRef === visit
         && r.priorAppointmentCallId === row.callId))
-      && r.state === 'open'
+      && (settling || r.state === 'open')
       && time(row.observedAt) && time(row.validUntil) && since <= row.observedAt && row.observedAt <= observedAt);
     expires = Math.min(expires, row.validUntil);
     seen.add(row.operationKey);
     // An independently saved visit still needs a choice on this exact call.
     // Keep the claim visible for the assigned office when the source ends
     // too early or a transfer also has a claim on this request.
-    const call = byCall.get(row.callId);
     if (call?.details?.requestId !== r.requestId || call.details.bookingOperationKey !== row.operationKey
         || !time(row.selectedAtMs) || row.selectedAtMs < call.connectedAt
         || row.selectedAtMs >= call.connectedAt + call.connectedMs || r.transferResult !== 'none') continue;
+    if (settling) {
+      // Missing or contradictory evidence keeps the same visible exception.
+      // A still-scheduled pair cannot resurrect a disputed visit.
+      if (reversed && r.bookingStatus === 'prior_link' && events.length
+          && events.every(event => event.action === row.reversal && isInstalledReversal(row, source, event.at))) {
+        Object.assign(r, { saveStatus: 'verified', bookingStatus: row.reversal });
+        // Preserve later staff decisions. Audit order also distinguishes
+        // updates made within the same millisecond.
+        const later = r.history.slice(r.history.indexOf(events[0]) + 1);
+        if (!later.some(entry => Object.hasOwn(dispositions, entry.action))) r.state = row.reversal;
+      }
+      continue;
+    }
     // An independently located calendar entry helps the dispatcher resolve
     // an orphan. It cannot supply a CRM link, a time or a booked outcome.
     if (unlinked) {

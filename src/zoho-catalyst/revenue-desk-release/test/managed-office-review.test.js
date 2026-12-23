@@ -394,6 +394,33 @@ test('a shift groups exceptions by request without dispatch, duplicate outreach 
   assert.ok(Object.isFrozen(result.attention[0].flags));
 });
 
+test('repeated blocked transfers leave an unrelated Friday callback available to the backup', async () => {
+  const f = scenario();
+  const friday = await f.queue('friday-drain', 20);
+  const { office, inspect, plan } = friday;
+  const details = { requestId: 'another-job', issueRef: 'another-issue', transferResult: 'blocked' };
+  office.source.calls.push(office.call('blocked', 'service_request', details));
+  office.source.calls.push(office.call('repeat', 'service_request', details));
+  f.advance(15);
+  const before = await inspect();
+  assert.deepEqual(before.attention.map(r => [r.requestId, r.flags, r.reviewer]), [
+    ['friday-drain', ['overdue', 'unclaimed'], plan.backupOwnerId],
+    ['another-job', ['failed_transfer'], plan.ownerId],
+  ]);
+  const { summary } = before;
+  assert.deepEqual([summary.connectedCalls, summary.eligibleRequests, summary.repeatCalls,
+    summary.failedTransfers, summary.acceptedTransfers, summary.unknownOutcomes,
+    summary.openCallbacks, summary.overdue], [3, 2, 1, 1, 0, 1, 1, 1]);
+  f.advance(1);
+  await claimOnce(f, friday);
+  f.advance(8);
+  office.adjust({ action: 'office_booking', source: 'customer_crm', appointmentRef: 'drain-visit' });
+  const after = await inspect();
+  assert.deepEqual(after.attention, [before.attention[1]]);
+  assert.deepEqual(after.summary, { ...summary, asOf: f.now(), bookedByOffice: 1, openCallbacks: 0, overdue: 0 });
+  assert.equal(after.deliveryAuthorized, false);
+});
+
 test('an unclaimed item appears at the backup threshold once and a repeat cannot move it', async () => {
   const f = scenario();
   const { office, call, inspect } = await f.queue('drain');
