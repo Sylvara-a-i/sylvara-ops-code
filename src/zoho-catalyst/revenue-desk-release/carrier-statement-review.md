@@ -34,6 +34,14 @@ transfer per session. This code has no provider client or financial writer.
    route, consent and association upstream. Neither a phone number nor
    similar timestamps prove that two calls belong together. Exclude
    telephone numbers, destinations, text, audio and authorization material.
+   For a warm transfer, independently verify
+   [human acceptance](README.md#human-acceptance-of-a-warm-transfer) on the
+   same attempt before supplying the exact handoff time. The completed
+   child leg must start strictly before acceptance and span its second.
+   A start in that same second is possible only when acceptance falls after
+   the second begins. The connected duration must cover the full seconds
+   remaining to the reported end. Rounded times cannot prove acceptance
+   or extend the AI interval. Hold unsupported conference legs.
 3. Call `projectTwilioVoice(pin, voice, evidence)`. Hold mismatched revisions,
    incomplete or foreign rows, unsupported legs and ambiguous handoffs.
    Treat a missing price as pending. Keep the connectivity estimate private.
@@ -45,6 +53,10 @@ transfer per session. This code has no provider client or financial writer.
    each exact AI interval, correction and customer link. Preserve independent
    cancellation evidence even when a call holds. Never fall back to an
    unbound snapshot, repeat a submission or generate a replacement invoice.
+   A changed transfer duration under the same revision requires reconciliation.
+   Earlier transfer projections omitted that duration. Preserve those records
+   for review if replay conflicts. Calls without transfers keep their original
+   identity, and later supplier prices do not change usage.
 
 Run `node --test test/twilio-usage-review.test.js`. For any future approved
 private test, compare a call with a handoff to both independent terminal

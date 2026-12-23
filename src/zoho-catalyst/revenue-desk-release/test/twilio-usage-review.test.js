@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { installOfflineGuard } = require('./helpers/offline-guard');
@@ -18,7 +19,7 @@ const accountSid = 'AC' + 'b'.repeat(32);
 const at = january.endMs + 500;
 const review = ({ pin, voice, evidence }) => projectTwilioVoice(pin, voice, evidence, () => at);
 
-function fixture() {
+function fixture({ transferLeadMs = 0, mediaTailMs = 0 } = {}) {
   const scenario = input({ plan: 'Launch' });
   scenario.smsRecords = [];
   scenario.records = [call('first', 30250), call('second', 29750, january.startMs + 80000)];
@@ -36,6 +37,8 @@ function fixture() {
     const transferSid = index ? null : sid(3 * index + 2);
     if (transferSid) {
       session.handoffAtMs = closedAtMs;
+      session.closedAtMs += mediaTailMs;
+      session.supplierSeconds = Math.ceil((session.closedAtMs - connectedAtMs) / 1000);
       session.carrierEndedAtMs += 90000;
     }
     const leg = (id, start, end, price) => {
@@ -46,8 +49,8 @@ function fixture() {
       return duration;
     };
     const parentSeconds = leg(parentSid, carrierConnectedAtMs - 1000, session.carrierEndedAtMs, '-0.0031');
-    const sipSeconds = leg(sipSid, connectedAtMs - 700, closedAtMs, '-0.000000000012');
-    if (transferSid) leg(transferSid, closedAtMs, session.carrierEndedAtMs, '-0.020');
+    const sipSeconds = leg(sipSid, connectedAtMs - 700, session.closedAtMs, '-0.000000000012');
+    if (transferSid) leg(transferSid, session.handoffAtMs - transferLeadMs, session.carrierEndedAtMs, '-0.020');
     evidence.bindings.push({ callKey, sessionKey, version, parentSid, sipSid, transferSid, parentSeconds, sipSeconds });
   }
   return { batch, pin, voice, evidence };
@@ -104,6 +107,130 @@ test('two calls with five carrier legs produce one aggregate AI minute, preservi
   assert.notEqual(originalKey, revised.voice.sessions[0].callKey);
   revised.batch.snapshot.voice = review(revised).voice;
   assert.deepEqual(ledger.reviewMonth(revised.batch).holds, ['carrier_parent_owner_conflict']);
+});
+
+test('a connected warm transfer preserves the exact handoff before media cleanup and supplier rounding', t => {
+  const data = fixture({ transferLeadMs: 3000, mediaTailMs: 5000 });
+  const result = review(data);
+  assert.equal(result.evidenceStatus, 'projected');
+  assert.equal(result.connectivity.legs, 5);
+  const [first, second] = result.voice.sessions;
+  assert.equal(first.handoffAtMs - first.connectedAtMs, 30250);
+  assert.equal(first.closedAtMs - first.handoffAtMs, 5000);
+  assert.equal(first.supplierSeconds, 36);
+  assert.equal(second.handoffAtMs, null);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const ledger = createMonthlyUsageLedger(db, owner);
+  data.batch.snapshot.voice = result.voice;
+  const summary = ledger.reviewMonth(data.batch);
+  assert.equal(summary.monthlyVoice.durationMs, 60000);
+  assert.equal(summary.monthlyVoice.minutes, 1);
+  assert.equal(summary.chargeMinor, null);
+  assert.equal(ledger.reviewMonth(data.batch).added, 0);
+});
+
+test('an earlier AI close still ends usage when office acceptance follows on the same transfer', t => {
+  const data = fixture({ transferLeadMs: 3000 });
+  const session = data.voice.sessions[0];
+  session.handoffAtMs += 1000;
+  const result = review(data);
+  assert.equal(result.evidenceStatus, 'projected');
+  assert.equal(result.voice.sessions[0].closedAtMs, session.handoffAtMs - 1000);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const ledger = createMonthlyUsageLedger(db, owner);
+  data.batch.snapshot.voice = result.voice;
+  const summary = ledger.reviewMonth(data.batch);
+  assert.equal(summary.monthlyVoice.durationMs, 60000);
+  assert.equal(summary.monthlyVoice.minutes, 1);
+  assert.equal(summary.chargeMinor, null);
+});
+
+test('carrier seconds may straddle the exact handoff but cannot contradict it', () => {
+  // Acceptance is 250 ms into its second. The carrier cannot order events inside that second.
+  const sameSecond = fixture({ transferLeadMs: 100 });
+  assert.equal(review(sameSecond).evidenceStatus, 'projected');
+  const data = fixture({ transferLeadMs: 3000 });
+  const { handoffAtMs } = data.voice.sessions[0];
+  const transfer = data.evidence.calls[2];
+  Object.assign(transfer, { end_time: utc(handoffAtMs + 100), duration: '4' });
+  assert.equal(review(data).evidenceStatus, 'projected');
+  Object.assign(transfer, { end_time: utc(handoffAtMs - 250), duration: '3' });
+  assert.equal(review(data).evidenceStatus, 'projected');
+  Object.assign(transfer, { end_time: utc(handoffAtMs - 251), duration: '3' });
+  held(data, 'timing');
+  held(fixture({ transferLeadMs: -750 }), 'timing');
+});
+
+test('a transfer cannot first connect at the exact instant of human acceptance', () => {
+  const data = fixture({ transferLeadMs: 100 });
+  const transfer = data.evidence.calls[2];
+  const session = data.voice.sessions[0];
+  session.handoffAtMs = Date.parse(transfer.start_time);
+  held(data, 'timing');
+  // A prior second permits earlier connection even with acceptance exactly on the boundary.
+  transfer.start_time = utc(session.handoffAtMs - 1);
+  assert.equal(review(data).evidenceStatus, 'projected');
+});
+
+test('the connected duration has to cover the observed seconds after a warm handoff', () => {
+  const data = fixture({ transferLeadMs: 3000 });
+  const transfer = data.evidence.calls[2];
+  transfer.duration = '1';
+  held(data, 'timing');
+  const seconds = Math.floor((Date.parse(transfer.end_time) - data.voice.sessions[0].handoffAtMs) / 1000);
+  transfer.duration = String(seconds);
+  assert.equal(review(data).evidenceStatus, 'projected');
+  transfer.duration = String(seconds - 1);
+  held(data, 'timing');
+});
+
+test('a changed transfer duration conflicts on replay while a delayed price leaves usage unchanged', t => {
+  const data = fixture({ transferLeadMs: 3000 });
+  const transfer = data.evidence.calls[2];
+  const price = transfer.price;
+  transfer.price = null;
+  const pending = review(data);
+  assert.equal(pending.connectivity.pending, 1);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const ledger = createMonthlyUsageLedger(db, owner);
+  data.batch.snapshot.voice = pending.voice;
+  assert.equal(ledger.reviewMonth(data.batch).added, 2);
+
+  transfer.price = price;
+  const priced = review(data);
+  assert.equal(priced.connectivity.pending, 0);
+  assert.deepEqual(priced.voice, pending.voice);
+  data.batch.snapshot.voice = priced.voice;
+  assert.equal(ledger.reviewMonth(data.batch).added, 0);
+
+  // Both durations can cover this handoff, but they cannot describe one source revision.
+  transfer.duration = String(Number(transfer.duration) - 1);
+  const revised = review(data);
+  assert.equal(revised.evidenceStatus, 'projected');
+  const [updated, ordinary] = revised.voice.sessions;
+  assert.notEqual(updated.carrierLegsKey, priced.voice.sessions[0].carrierLegsKey);
+  const { sipSid, sipSeconds, parentSeconds } = data.evidence.bindings[1];
+  const originalLegs = [sipSid.toLowerCase(), sipSeconds, null, parentSeconds].join(':');
+  const originalKey = createHash('sha256').update('twilio-legs-v1:' + originalLegs).digest('hex');
+  assert.equal(ordinary.carrierLegsKey, originalKey);
+  data.batch.snapshot.voice = revised.voice;
+  const conflict = ledger.reviewMonth(data.batch);
+  assert.deepEqual(conflict.holds, ['conflicting_duplicate']);
+  assert.equal(conflict.chargeMinor, null);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_history').get().n, 2);
+});
+
+test('a transfer from a different parent or conflicting transfer evidence holds the entire batch', () => {
+  const data = fixture({ transferLeadMs: 3000 });
+  const transfer = data.evidence.calls[2];
+  transfer.parent_call_sid = data.evidence.bindings[1].parentSid;
+  held(data, 'leg');
+  transfer.parent_call_sid = data.evidence.bindings[0].parentSid;
+  data.evidence.calls.push({ ...transfer, start_time: utc(data.voice.sessions[0].handoffAtMs) });
+  held(data, 'conflict');
 });
 
 test('a missing price is pending and later supplier revisions do not change the customer interval', () => {
@@ -182,7 +309,7 @@ test('completed parent, SIP and transfer legs must corroborate their independent
     [1, { end_time: utc(january.startMs + 20000) }, 'timing'],
     [2, { parent_call_sid: null }, 'leg'],
     [2, { end_time: utc(at + 10000) }, 'timing'],
-    [2, { start_time: utc(january.startMs + 1000) }, 'timing'],
+    [2, { start_time: utc(january.startMs - 1000) }, 'timing'],
   ]) {
     const data = fixture();
     Object.assign(data.evidence.calls[index], fields);
