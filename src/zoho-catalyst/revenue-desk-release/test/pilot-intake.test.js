@@ -1,0 +1,168 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const guard = require('./helpers/offline-guard').installOfflineGuard();
+const { verifyPilotIntake } = require('../lib/pilot-intake');
+const { walkthrough } = require('../../revenue-desk-call-runtime/sales-demo/coverage-walkthrough');
+const { customTestWeek } = require('../lib/pilot-plan');
+const { rehearsal } = require('./helpers/pilot-activation');
+const { matchingIntake } = require('./helpers/pilot-intake');
+const { proposal, ref, answering } = require('./helpers/pilot-coverage');
+const { coverage_policy: policy } = require('../../../../docs/product/free-revenue-leak-test-release-contract.json').release_acceptance;
+
+test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
+
+function example(input = proposal()) {
+  const { plan, record: { signed, verified }, start } = rehearsal(input);
+  const intake = matchingIntake(plan, signed, verified, start);
+  return { plan, signed, verified, start, intake,
+    check: (value = intake, at = start) => verifyPilotIntake(plan, value, signed, verified, at) };
+}
+
+function rejectChanges(f, changes) {
+  for (const change of changes) {
+    const copy = structuredClone(f.intake);
+    change(copy);
+    assert.equal(f.check(copy), false, String(change));
+  }
+}
+
+// Check the labels the operator actually sees. Only the separate, confirmed
+// setup and signed submission below can establish a matching choice.
+const discussion = walkthrough();
+function compareDiscussion(mode, choice) {
+  const windows = [...discussion.matchAll(/name="trial-window" value="(\w+)"[^>]*><span>([^<]+)<\/span>/g)];
+  assert.deepEqual(windows.map(match => match[1]).sort(), Object.keys(policy.choices).sort());
+  assert.equal(windows.find(match => match[1] === mode)[2], choice.schedule);
+  assert.ok(discussion.includes('name="trial-priority" value="' + choice.priority + '"'));
+  assert.ok(discussion.includes('<span>' + choice.fallback + '</span>'));
+  for (const label of [choice.owner.role, choice.backup.role, choice.due]) {
+    assert.ok(discussion.includes('<option>' + label + '</option>'));
+  }
+  for (const step of [choice.staff, choice.onCall].filter(Boolean)) {
+    assert.ok(discussion.includes('<option value="' + step.trigger + '">'));
+    if (step.ring) assert.ok(discussion.includes('<option>' + step.ring + '</option>'));
+  }
+}
+
+for (const [mode, priorities] of Object.entries(policy.choices)) for (const priority of priorities) {
+  test('only the agreed schedule and priority match ' + mode + ' / ' + priority, () => {
+    const input = proposal(mode);
+    input.answering = answering(mode, priority, 'either', 'busy');
+    const f = example(input);
+    compareDiscussion(mode, f.intake.confirmation.choice);
+    const before = structuredClone(f.intake);
+    assert.equal(f.check(), true);
+    assert.deepEqual(f.intake, before);
+    for (const change of [
+      c => { c.schedule = 'Other'; },
+      c => { c.priority = priority === 'first' ? 'team_first' : 'sylvara_first'; },
+      c => { c.warning = c.warning ? null : 'accepted'; },
+    ]) {
+      const copy = structuredClone(f.intake);
+      change(copy.confirmation.choice);
+      change(copy.submission.choice);
+      assert.equal(f.check(copy), false);
+    }
+  });
+}
+
+test('suggestions, old receipts and signatures added later cannot authorize a test', () => {
+  const f = example();
+  assert.equal(verifyPilotIntake(structuredClone(f.plan), f.intake, f.signed, f.verified, f.start), false);
+  assert.equal(verifyPilotIntake(f.plan, f.intake, f.signed, f.verified), false);
+  rejectChanges(f, [
+    i => { i.confirmation.source = 'tablet_suggestion'; }, i => { i.confirmation.confirmedAt = f.start; },
+    i => { i.confirmation.setupRevision = ref(99); }, i => { i.confirmation.operatorRef = ref(99); },
+    i => { i.submission.source = 'form_2'; }, i => { i.submission.decision = 'contact_consent'; },
+    i => { i.submission.choice = i.confirmation.choice; }, i => { i.submission.artifact.noticeRef = ref(99); },
+    i => { i.submission.artifact.reportRef = ref(99); }, i => { i.submission.artifact.signedAt++; },
+    i => { delete i.creation; }, i => { i.creation.createdAt--; }, i => { i.creation.signatureAtCreation = false; },
+    i => { i.creation.entryRef = ref(99); }, i => { i.creation.signatureRef = ref(99); },
+    i => { i.creation.signerRef = ref(99); }, i => { i.creation.signedRef = ref(99); },
+    i => { i.submission.unverified = true; },
+  ]);
+  f.verified.status = 'pending';
+  assert.equal(f.check(), false);
+});
+
+test('a shallow copy or computed field is not an independent observation', () => {
+  const f = example();
+  let read = false;
+  rejectChanges(f, [
+    i => { i.submission.choice = { ...i.confirmation.choice }; },
+    i => { i.submission.artifact = { ...f.verified.artifact }; },
+    i => { i.submission.entryRef = i.creation.entryRef = f.plan.journeyRef; },
+    i => { Object.defineProperty(i.permission, 'signerRef', { get() { read = true; return i.creation.signerRef; } }); },
+  ]);
+  assert.equal(read, false);
+});
+
+test('permission must cover this signer, shop, journey, operator, approved route and actual start', () => {
+  const f = example();
+  rejectChanges(f, [
+    i => { i.permission.scope.locationId = 'other'; }, i => { i.permission.scope.companyId = 'other'; },
+    i => { i.permission.signerRef = ref(99); }, i => { i.permission.permissionRef = ref(99); },
+    i => { i.permission.status = 'revoked'; }, i => { i.permission.action = 'contact'; },
+    i => { i.permission.dealRef = ref(99); }, i => { i.permission.journeyRef = ref(99); },
+    i => { i.permission.routeRef = ref(99); }, i => { i.permission.validFrom = f.start - 1; },
+    i => { i.permission.observedAt = f.start + 1; }, i => { i.permission.validUntil = f.start; },
+    i => { i.permission.observedAt = f.signed.signedAt; },
+  ]);
+});
+
+test('the approved shop date and half-open start bounds are independent of the signature', () => {
+  const f = example();
+  const { from, until } = f.intake.confirmation.window;
+  assert.equal(f.check(f.intake, from), true);
+  assert.equal(f.check(f.intake, from - 1), false);
+  assert.equal(f.check(f.intake, until - 1), true);
+  assert.equal(f.check(f.intake, until), false);
+  rejectChanges(f, [
+    i => { i.submission.window.until++; },
+    i => { i.confirmation.window.date = i.submission.window.date = '2027-01-10'; },
+    i => { i.confirmation.window.from = i.submission.window.from = from - 1; },
+    i => { i.confirmation.window.until = i.submission.window.until = until + 86400000; },
+  ]);
+});
+
+test('same role needs two distinct people and every follow-up and overflow choice must match', () => {
+  const input = proposal();
+  input.answering = answering(input.coverageMode, 'unanswered', 'no_answer', 'busy');
+  const f = example(input);
+  const { confirmation, submission } = f.intake;
+  confirmation.choice.backup.role = submission.choice.backup.role = 'Dispatcher';
+  assert.equal(f.check(), true);
+  rejectChanges(f, [i => { i.submission.choice.backup.role = 'Owner'; }]);
+  for (const change of [
+    c => { c.owner.role = 'Unverified'; }, c => { c.backup.id = c.owner.id; }, c => { c.notify = false; },
+    c => { c.due = 'Next opening'; }, c => { c.fallback = 'Voicemail'; }, c => { c.staff.trigger = 'either'; },
+    c => { c.staff.ring = '25 seconds'; }, c => { c.onCall.ring = '20 seconds'; }, c => { c.onCall = null; },
+  ]) {
+    const copy = structuredClone(f.intake);
+    change(copy.confirmation.choice);
+    change(copy.submission.choice);
+    assert.equal(f.check(copy), false, String(change));
+  }
+});
+
+test('overnight starts, dated exceptions, alternatives and exact line references survive independent review', () => {
+  const input = proposal('CustomHours');
+  input.customHours.weeklyHours = customTestWeek(['Sunday', 'Monday'], '22:00', '01:00');
+  Object.assign(input.followUp, { inboxRef: null, fallback: 'voicemail', humanRef: null });
+  const f = example(input);
+  for (const row of [f.intake.confirmation, f.intake.submission]) {
+    row.choice.custom = { days: ['Sun', 'Mon'], from: '22:00', until: '01:00' };
+  }
+  assert.equal(f.check(), true);
+  rejectChanges(f, [
+    i => { i.confirmation.choice.custom.days.pop(); i.submission.choice.custom.days.pop(); },
+    i => { i.submission.setup.businessHours.hoursExceptions[0].date = '2027-01-02'; },
+    i => { i.submission.setup.customHours.hoursExceptions = []; },
+    i => { i.submission.setup.customHours.weeklyHours.Monday = 'Closed'; },
+    i => { i.submission.setup.followUp.voicemailRef = ref(99); }, i => { i.submission.setup.numberRef = ref(99); },
+    i => { i.submission.setup.mainRef = ref(99); }, i => { i.submission.setup.answering.restoreRef = ref(99); },
+    i => { i.submission.setup.setupRevision = ref(99); }, i => { i.submission.setup.scope.profile = 'launch_v1'; },
+  ]);
+});
