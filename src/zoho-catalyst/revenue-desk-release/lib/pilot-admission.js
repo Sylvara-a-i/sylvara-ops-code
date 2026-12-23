@@ -19,17 +19,23 @@ function check(ok) {
   if (!ok) throw new Error('Assisted admission requires reconciliation.');
 }
 
-function matchedState(snapshot, activation, now) {
+function matchedState(snapshot, activation, since, now) {
   const { binding } = activation;
   const { startedAt, deploymentId, coverageMode } = binding;
   check(exact(snapshot, ['source', 'access', 'version', 'permissionRef', 'reportRef', 'noticeRef',
-    'signedRef', 'readbackRef', 'deployment', 'observedAt', 'validUntil'])
+    'signedRef', 'readbackRef', 'deployment', 'stop', 'observedAt', 'validUntil'])
     && snapshot.source === 'independent_readback' && snapshot.access === 'active'
     && snapshot.reportRef === activation.reportRef && snapshot.noticeRef === activation.noticeRef
     && snapshot.signedRef === activation.signedRef && snapshot.readbackRef === activation.readbackRef
     && snapshot.version === activation.version && reference(snapshot.permissionRef)
     && time(snapshot.observedAt) && time(snapshot.validUntil) && startedAt <= snapshot.observedAt
     && snapshot.observedAt <= now && now < Math.min(snapshot.validUntil, startedAt + week));
+  // A durable Stop can precede the deployment update. Require a complete
+  // independent lookup on every pass, including after the winning claim.
+  const { stop } = snapshot;
+  check(time(stop?.observedAt) && since <= stop.observedAt && stop.observedAt <= snapshot.observedAt
+    && same(stop, { source: 'independent_stop_readback', complete: true, scope: binding.scope,
+      deploymentId, activationRef: binding.activationRef, observedAt: stop.observedAt, at: null, reason: null }));
   const { countedCallKeys } = snapshot.deployment;
   check(same(snapshot.deployment, { deploymentId, row: { ROWID: activation.rowId }, activation: binding,
     coverageMode, actualStartAt: iso(startedAt), expiresAt: iso(startedAt + week), callLimit: 25,
@@ -120,7 +126,8 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
         clock();
         const lookup = Object.freeze({ binding, callRef });
         const current = async () => {
-          const state = matchedState(await readState(binding, signal), activation, clock());
+          const since = clock();
+          const state = matchedState(await readState(binding, signal), activation, since, clock());
           deadline = Math.min(deadline, state.validUntil);
           return structuredClone(state);
         };
@@ -210,9 +217,8 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
         check(refreshed.observedAt >= consentSince && same(refreshed, { ...consent, observedAt: refreshed.observedAt,
           validUntil: refreshed.validUntil }));
         deadline = Math.min(deadline, refreshed.validUntil);
-        const finalSince = clock();
         const final = await current();
-        check(sameAccess(active, final) && final.observedAt >= finalSince
+        check(sameAccess(active, final)
           && decidePilotCoverage(plan, pickup, clock()).disposition === 'admission_required');
         return result('admitted', decision.reason, entry, deadline);
       }, timeoutMs);

@@ -94,6 +94,64 @@ test('permission expiry, consent withdrawal and Stop while reserving remain clos
   }
 });
 
+test('an independent Stop blocks admission even while the active deployment still shows no Stop', async () => {
+  for (const phase of ['before', 'consent', 'reserved', 'refreshed']) {
+    const f = journey();
+    const { callRef } = f.arrival(1, 19, 'direct');
+    let writes = 0, reads = 0;
+    if (phase === 'before') f.held.at = f.clock.value;
+    const admit = f.host({
+      readConsent: async (...args) => {
+        const answer = await f.readers.readConsent(...args);
+        reads++;
+        if (phase === (reads === 1 ? 'consent' : 'refreshed')) f.held.at = f.clock.value;
+        return answer;
+      },
+      claim: async (...args) => {
+        writes++;
+        const saved = await f.readers.claim(...args);
+        if (phase === 'reserved') f.held.at = f.clock.value;
+        return saved;
+      },
+    });
+    const reserved = phase === 'reserved' || phase === 'refreshed';
+    const result = await admit(callRef);
+    off(result);
+    assert.equal(result.status, reserved ? 'reconcile' : 'hold', phase);
+    assert.ok(!('entry' in result) && !('pickupBefore' in result));
+    assert.equal((await admit(callRef)).status, 'hold');
+    assert.equal(reads, phase === 'before' ? 0 : reserved ? 2 : 1);
+    assert.equal(writes, Number(reserved));
+    assert.equal(f.deployment.stoppedAt, null);
+    assert.equal(f.rows('admission').length, writes);
+    assert.equal(f.rows('connection').length, 0);
+  }
+});
+
+test('each admission check needs fresh and complete Stop evidence for this activation', async () => {
+  for (const stage of [1, 2, 3]) {
+    for (const change of [
+      row => { delete row.stop; }, row => { row.stop = null; }, row => { row.stop.complete = false; },
+      row => { row.stop.scope.companyId = 'other'; }, row => { row.stop.activationRef = ref(84); },
+      row => { row.stop.deploymentId = 'other'; }, row => { row.stop.observedAt--; },
+      row => { row.stop.observedAt++; }, row => { row.observedAt--; row.stop.observedAt--; },
+    ]) {
+      const f = journey();
+      const { callRef } = f.arrival(1, 19, 'direct');
+      let count = 0;
+      const result = await f.host({ readState: async (...args) => {
+        const row = await f.readers.readState(...args);
+        if (++count === stage) change(row);
+        return row;
+      } })(callRef);
+      assert.equal(result.status, stage === 3 ? 'reconcile' : 'hold');
+      assert.equal(count, stage);
+      assert.equal(f.rows('admission').length, Number(stage === 3));
+      assert.equal(f.rows('connection').length, 0);
+    }
+  }
+});
+
 test('a lost claim reply or final revocation can leave a single owner but cannot release media or retry', async () => {
   for (const revoke of [true, false]) {
     const f = journey();
