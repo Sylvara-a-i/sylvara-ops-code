@@ -1,6 +1,27 @@
 # Revenue Desk Current Delivery State
 
-[Release checklist, owners and next proofs](#december-22-2026--release-checklist)
+[Current acceptance criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
+· [Earlier release checklist](#december-22-2026--release-checklist)
+
+## December 23, 2026 — acceptance revision 3
+
+**All three releases remain on hold.** The source milestones below extend the
+earlier checklist through [#488](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/488).
+Preserve each older receipt with its source and scope. A local exercise or a
+signed-in account cannot substitute for an installed, independently observed
+workflow.
+
+| Owner | Reviewed source | Next independent check |
+| --- | --- | --- |
+| v0.4 voice | [#474](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/474), [#475](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/475) and [#477](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/477) bind timing, the keypad cue and media review. [#481](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/481)–[#483](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/483) and [#485](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/485) cover protected text, corrected intake, signature checks and late usage. | Verify the isolated route, permission, approved media, retention, costs, restricted visit and effect readers, and exact settlement Job. First use the sender-free build under separate authorization. Require receipt and device checks for full acceptance. |
+| v0.4 operator | [#478](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/478) limits personalization to one approved Lead and the paired tablet. | Recheck access, expiry, Stop and clean display on the physical device. Keep the operator visit separate from any fictional self-service exercise. |
+| v0.5 onboarding and reporting | [#476](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/476) and [#479](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/479) separate updates and match outcomes to the private report. [#484](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/484) preserves original connections at cutoff. | Match the original restricted journey before signing. Verify after-hours activation, one callback request across repeated connections, both cutoff paths, restoration, private delivery and staff outcomes. No booking. |
+| v1.0 service | [#480](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/480) checks reviewed call access. [#486](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/486) keeps edits in a versioned location draft. [#487](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/487) checks the source call before releasing reviewed text. [#488](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/488) matches carrier timing to human acceptance. | Prove one [paid pairing](../product/free-revenue-leak-test-release-contract.md#paid-workflow), office recovery and owner review across two companies. Verify both entry paths, cancellation and financial readback. Keep routes and automated posting off. |
+
+If an appointment or CRM update is uncertain, retain the original references
+and assign reconciliation to the office. Block further creates for that
+request. Restore the last approved location configuration and independently
+verify routing before reentry. Preserve the existing practice installation.
 
 ## December 22, 2026 — release checklist
 

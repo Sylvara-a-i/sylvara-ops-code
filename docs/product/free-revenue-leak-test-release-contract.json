@@ -5,7 +5,12 @@
   "environments": ["development", "dark_production"],
   "customer_facing_name": "Free Revenue Leak Test",
   "release_acceptance": {
-    "revision": 2,
+    "revision": 3,
+    "receipts": {
+      "previous_revision": 2,
+      "previous_scope": "historical_only",
+      "allow_automatic_promotion": false
+    },
     "grants_execution_authority": false,
     "common": [
       "verified_source_and_offline_tests",
@@ -19,6 +24,7 @@
     ],
     "v0.4": {
       "purpose": "sales_demo",
+      "booking_allowed": false,
       "isolated_profile": "sales_demo_v04",
       "enabled_by_default": false,
       "requires_deal_or_subscription": false,
@@ -58,6 +64,8 @@
       "purpose": "free_test",
       "entry": "assisted Form 1",
       "initial_coverage": "AfterHoursOnly",
+      "authorized_coverage": ["AfterHoursOnly"],
+      "booking_allowed": false,
       "additional_coverage_requires_provider_timing_and_restoration": true,
       "required": [
         "ipad_assisted_entry_and_recovery",
@@ -66,6 +74,9 @@
         "inactive_staging_and_separate_activation_approval",
         "originating_route_and_confirmed_private_capture",
         "admission_cutoff_and_late_settlement",
+        "distinct_connected_calls_including_repeats_and_spam",
+        "repeat_issue_link_and_accountable_callback_list",
+        "staff_outcomes_unknowns_and_comparable_results_review",
         "independent_original_route_restoration_or_explicit_pending",
         "signed_original_report_recipient_and_delivery_window",
         "exact_crm_analytics_cohort_and_private_pdf_pair",
@@ -75,10 +86,36 @@
     "v1.0": {
       "purpose": "paid_launch",
       "eligible_origins": ["reviewed_free_test", "direct_paid"],
+      "capabilities": [
+        "coverage", "spam_review", "calendar_booking", "crm_integration",
+        "qualification", "warm_transfer", "managed_review"
+      ],
+      "appointments": {
+        "supported_pairings": 1,
+        "enabled_by_default": false,
+        "eligible_work": "approved_routine_only",
+        "requires": [
+          "current_location_rules_and_permission",
+          "confirmed_customer_property_job_and_corrected_contact",
+          "current_availability_explicit_selection_and_recheck",
+          "exclusive_slot_and_request_claim",
+          "conditional_crm_save_preserving_office_edits",
+          "independent_appointment_and_linked_crm_readback"
+        ],
+        "partial_or_unknown": "office_reconciliation_without_promise_or_replay"
+      },
       "required": [
         "both_paid_origins_and_explicit_terms_acceptance",
         "independent_company_configuration_without_redeployment",
+        "concurrent_companies_and_isolated_rollback",
+        "configured_route_verified_per_coverage_mode",
+        "reversible_call_classification_separate_from_usage",
+        "one_verified_appointment_and_linked_crm_record",
+        "conflicting_slot_and_partial_save_recovery",
         "transfer_fallback_and_office_acknowledgment",
+        "office_owner_backup_and_overdue_recovery",
+        "approved_rule_change_retest_and_recurrence_review",
+        "monthly_owner_review_with_verified_outcomes_and_unknowns",
         "billing_webhook_contained_or_verified_sync_only",
         "subscription_usage_invoice_and_books_reconciliation",
         "private_reporting_and_support_cost_review",
@@ -86,7 +123,7 @@
         "separate_paid_customer_activation"
       ]
     },
-    "deferred": ["public Form 1", "public Bookings", "calendar synchronization", "client portal"],
+    "deferred": ["public Form 1", "public Bookings", "general calendar synchronization", "client portal", "automatic usage posting", "automated outreach"],
     "proof_stages": ["source", "installed", "native_verified", "release_review"],
     "production_transition": ["verified_immutable_source", "isolated_development_acceptance", "dark_production_readback", "separately_authorized_controlled_canary", "independent_acceptance_and_rollback_review"],
     "exclusive_effect": {

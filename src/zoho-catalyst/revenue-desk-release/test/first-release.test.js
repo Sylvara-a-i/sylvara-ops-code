@@ -38,7 +38,13 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates['v0.4'].isolated_profile, 'sales_demo_v04');
   assert.equal(gates['v0.4'].requires_deal_or_subscription, false);
   const candidate = gates['v0.4'].native_candidate;
-  assert.equal(gates.revision, 2);
+  assert.equal(gates.revision, 3);
+  for (const profile of [require('../release-contract.json'), require('../setup-journey-release-contract.json'),
+    require('../free-test-journey-core-v1-release-contract.json')]) {
+    // Each generated manifest must bind the authoritative product revision.
+    const path = 'docs/product/free-revenue-leak-test-release-contract.json';
+    assert.equal(profile.contract_files.filter(file => file === path).length, 1);
+  }
   assert.equal(candidate.carrier, 'twilio_programmable_voice');
   assert.equal(candidate.agent, 'gpt-live-1.2');
   assert.equal(candidate.control_host, 'render');
@@ -56,6 +62,9 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.ok(candidate.evidence.includes('pre_media_isolation_and_verified_company_policy_and_model'));
   assert.ok(candidate.evidence.includes('independent_carrier_and_session_closure_and_reconciled_usage'));
   assert.ok(candidate.evidence.includes('independent_final_callback_and_normal_hangup'));
+  assert.ok(candidate.evidence.includes('independently_verified_mailbox_receipt'));
+  assert.ok(gates['v0.4'].required.includes('corrected_callback_and_real_inbox_receipt'));
+  assert.ok(gates['v0.4'].required.includes('three_timed_demonstrations_on_device'));
   assert.ok(gates['v0.4'].required.includes('separate_prospect_participation_approval'));
   assert.deepEqual(product.shared_call_runtime.engagement_types, ['free_test', 'paid_service']);
   assert.equal(product.production_scope.traffic_activation_allowed, false);
@@ -63,6 +72,76 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.ok(gates['v1.0'].required.includes('billing_webhook_contained_or_verified_sync_only'));
   assert.equal(gates.exclusive_effect.conditional_zcql_is_sufficient, false);
   assert.equal(gates.exclusive_effect.claims_storage_engine_overlap, false);
+});
+
+test('only paid Launch requires one independently verified calendar and CRM pairing', () => {
+  const launch = gates['v1.0'];
+  assert.deepEqual(gates.receipts, {
+    previous_revision: 2, previous_scope: 'historical_only', allow_automatic_promotion: false,
+  });
+  assert.deepEqual(launch.capabilities, [
+    'coverage', 'spam_review', 'calendar_booking', 'crm_integration',
+    'qualification', 'warm_transfer', 'managed_review',
+  ]);
+  assert.deepEqual(launch.appointments, {
+    supported_pairings: 1,
+    enabled_by_default: false,
+    eligible_work: 'approved_routine_only',
+    requires: [
+      'current_location_rules_and_permission',
+      'confirmed_customer_property_job_and_corrected_contact',
+      'current_availability_explicit_selection_and_recheck',
+      'exclusive_slot_and_request_claim',
+      'conditional_crm_save_preserving_office_edits',
+      'independent_appointment_and_linked_crm_readback',
+    ],
+    partial_or_unknown: 'office_reconciliation_without_promise_or_replay',
+  });
+  assert.deepEqual(launch.eligible_origins, ['reviewed_free_test', 'direct_paid']);
+  for (const criterion of [
+    'both_paid_origins_and_explicit_terms_acceptance',
+    'independent_company_configuration_without_redeployment',
+    'concurrent_companies_and_isolated_rollback',
+    'configured_route_verified_per_coverage_mode',
+    'reversible_call_classification_separate_from_usage',
+    'one_verified_appointment_and_linked_crm_record',
+    'conflicting_slot_and_partial_save_recovery',
+    'transfer_fallback_and_office_acknowledgment',
+    'office_owner_backup_and_overdue_recovery',
+    'approved_rule_change_retest_and_recurrence_review',
+    'monthly_owner_review_with_verified_outcomes_and_unknowns',
+    'billing_webhook_contained_or_verified_sync_only',
+    'subscription_usage_invoice_and_books_reconciliation',
+    'private_reporting_and_support_cost_review',
+    'cancellation_offboarding_and_service_restoration',
+    'separate_paid_customer_activation',
+  ]) assert.ok(launch.required.includes(criterion), criterion);
+  assert.deepEqual(gates.deferred, ['public Form 1', 'public Bookings', 'general calendar synchronization',
+    'client portal', 'automatic usage posting', 'automated outreach']);
+  const profiles = product.shared_call_runtime.capability_profiles;
+  for (const profile of profiles.filter(p => p.engagement_type === 'paid_service')) {
+    assert.equal(profile.runtime_activation_allowed, false);
+    assert.equal(profile.billing_mode, 'disabled');
+  }
+  assert.ok(product.out_of_scope.includes('booking')); // The existing installation cannot grant a paid capability.
+});
+
+test('callback trials and private demonstrations have no appointment authority', () => {
+  const pilot = gates['v0.5'];
+  assert.equal(gates['v0.4'].booking_allowed, false);
+  assert.equal(pilot.booking_allowed, false);
+  assert.deepEqual(pilot.authorized_coverage, ['AfterHoursOnly']);
+  assert.equal(pilot.initial_coverage, pilot.authorized_coverage[0]);
+  assert.equal(pilot.additional_coverage_requires_provider_timing_and_restoration, true);
+  assert.ok(pilot.required.includes('distinct_connected_calls_including_repeats_and_spam'));
+  assert.ok(pilot.required.includes('repeat_issue_link_and_accountable_callback_list'));
+  assert.ok(pilot.required.includes('staff_outcomes_unknowns_and_comparable_results_review'));
+  const [trial] = product.shared_call_runtime.capability_profiles;
+  assert.equal(trial.engagement_type, 'free_test');
+  assert.ok(trial.prohibited_capabilities.includes('booking'));
+  assert.equal(trial.billing_mode, 'none');
+  assert.equal(product.commercial_boundary.ends_on_first_limit, true);
+  assert.equal(product.commercial_boundary.paid_acceptance_separate, true);
 });
 
 // Synthetic evidence shapes exercise the comparator only. They never dispatch a
