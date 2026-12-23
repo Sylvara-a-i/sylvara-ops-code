@@ -11,6 +11,7 @@ const { matchesPaidAdmission } = require('./launch-coverage');
 
 const verified = new WeakMap();
 const calendarOnly = new WeakMap();
+const reversals = new WeakMap();
 const readers = ['readPaid', 'readReview', 'readCall', 'readClaim', 'readSelection', 'readAvailability',
   'readAppointment', 'readJob'];
 const operations = [...readers, 'insertClaim', 'reserve', 'saveJob'];
@@ -32,6 +33,14 @@ function isInstalledBooking(value, source) {
 function isInstalledCalendarOnly(value, source) {
   const route = calendarOnly.get(value);
   return !!route && source?.lineRef === route.mainRef && source.scheduleRef === route.routeRef;
+}
+
+// A terminal read is never a booking. Check the office event time against
+// the original visit without exposing its time on the exception receipt.
+function isInstalledReversal(value, source, eventAt = value?.observedAt) {
+  const proof = reversals.get(value);
+  return !!proof && source?.lineRef === proof.route.mainRef && source.scheduleRef === proof.route.routeRef
+    && time(eventAt) && proof.earliestAt <= eventAt && eventAt <= value.observedAt;
 }
 
 // Receivers compare this commitment with their own current intake under
@@ -261,12 +270,14 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
           callId, selectedAtMs, selectionId, revision, sourceRevision, contactRef };
       }
 
-      async function appointment(slot, consent, expectedId) {
+      async function appointment(slot, consent, expectedId, expectedStatus = 'scheduled') {
         const record = await read('readAppointment', undefined, true);
         failure = 'appointment_unverified';
+        const status = record?.status;
         check(id(record?.appointmentId) && (expectedId === null || expectedId === record.appointmentId)
-          && same(record, { appointmentId: record.appointmentId, status: 'scheduled', ...visit(slot, consent) }));
-        return record.appointmentId;
+          && (expectedStatus === null ? ['scheduled', 'cancelled', 'missed'].includes(status) : status === expectedStatus)
+          && same(record, { appointmentId: record.appointmentId, status, ...visit(slot, consent) }));
+        return record;
       }
 
       function patch(slot, consent, visitId) {
@@ -291,31 +302,45 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         // observation agree. A changed ID or cancellation cannot leave behind
         // a positive appointment flag on the exception returned to the office.
         await currentSelection(consent);
-        const visitId = await appointment(slot, consent, expectedId);
+        const installedRead = mode === 'reconcile' && setup !== undefined;
+        const { appointmentId: visitId, status } = await appointment(slot, consent, expectedId,
+          installedRead ? null : 'scheduled');
+        const reversed = status !== 'scheduled';
         const saved = await read('readJob', jobKey);
         failure = 'crm_unverified';
         // Only the original, independently observed, still-open job can
         // establish a calendar-only exception. An unavailable or edited
         // record, conflicting link or different company remains unproven.
-        const unlinked = mode === 'reconcile' && setup !== undefined && same(saved, originalJob);
+        const unlinked = installedRead && !reversed && same(saved, originalJob);
+        // A staff reversal must keep the exact original booking on the
+        // same job. An empty calendar or missing CRM link proves nothing.
+        const change = reversed ? { status, lastChange: 'staff' }
+          : { lastChange: { operationKey, previousVersion: crmVersion } };
         check(unlinked || (id(saved?.version) && saved.version !== crmVersion
-          && same(saved, { ...job, ...patch(slot, consent, visitId), version: saved.version,
-            lastChange: { operationKey, previousVersion: crmVersion } })));
+          && same(saved, { ...job, ...patch(slot, consent, visitId), ...change, version: saved.version })));
         await fresh();
         await currentCall();
         // Staff may have edited either record during those checks. Require
         // the same CRM revision (even for the original open job), then the
-        // same scheduled visit, within the original confirmation deadline.
+        // same visit and status, within the original confirmation deadline.
         // Native confirmation still needs a coherent conditional read across
         // both systems to exclude simultaneous edits between observations.
         const latest = await read('readJob', jobKey);
         failure = 'crm_unverified';
         check(same(latest, saved));
-        await appointment(slot, consent, visitId);
+        await appointment(slot, consent, visitId, status);
         await finalCallerCheck(consent);
         const observedAt = current();
         const source = { sourceRevision, contactRef, issueRef, serviceCode, callId,
           selectedAtMs: consent.selectedAtMs, observedAt, validUntil };
+        if (reversed) {
+          const earliestAt = status === 'missed' ? slot.endMs : consent.selectedAtMs;
+          check(earliestAt <= observedAt);
+          const receipt = result('office_review', 'inactive_pair',
+            { ...source, reversal: status, priorAppointmentRef: visitId });
+          reversals.set(receipt, { route: setup.coverage, earliestAt });
+          return receipt;
+        }
         if (unlinked) {
           const pending = result('reconcile', 'crm_unverified', { ...source, calendarOnlyRef: visitId });
           calendarOnly.set(pending, setup.coverage);
@@ -394,7 +419,7 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
       const reserved = await write('reserve', { data: visit(slot, consent),
         expectedVersion: slot.version, capacity: calendar.policy.capacity });
       if (reserved !== true) return result('reconcile', 'reservation_conflict');
-      const reservedId = await appointment(slot, consent, null);
+      const { appointmentId: reservedId } = await appointment(slot, consent, null);
       if (!await openJob()) return result('reconcile', 'job_changed');
       await fresh();
       // A dispatcher can cancel or move the original visit while we check
@@ -407,7 +432,7 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
         patch: patch(slot, consent, reservedId) });
       if (saved !== true) {
         await currentCall();
-        const visitId = await appointment(slot, consent, reservedId);
+        const { appointmentId: visitId } = await appointment(slot, consent, reservedId);
         await finalCallerCheck(consent);
         appointmentId = visitId;
         return result('reconcile', 'crm_conflict');
@@ -425,4 +450,4 @@ function appointmentWorkflow({ binding: supplied, policy, adapter, keySecret, se
 }
 
 module.exports = { createLaunchAppointment, createPairingExercise, isVerifiedBooking, isInstalledBooking,
-  isInstalledCalendarOnly, reviewReference };
+  isInstalledCalendarOnly, isInstalledReversal, reviewReference };

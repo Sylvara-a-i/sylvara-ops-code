@@ -182,6 +182,64 @@ test('a pending appointment operation cannot be assigned to two requests before 
   await assert.rejects(f.snapshot(), held);
 });
 
+test('a repeat transfer failure keeps each call and one unresolved office task', async () => {
+  for (const transferResult of ['blocked', 'failed']) {
+    const f = officeFixture({ scope: paid });
+    const { calls } = f.source;
+    calls[0].details.transferResult = transferResult;
+    calls.push(f.call('ordinary'));
+    assert.equal(Object.hasOwn((await f.snapshot()).requests[0], 'failedTransferCalls'), false);
+    calls.push(f.call('retry', 'service_request', { transferResult }));
+    calls.push(f.call('later', 'service_request', { transferResult }));
+    const view = await f.snapshot();
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.callbacks.length, 0);
+    assert.deepEqual(view.issues.map(issue => issue.kind), ['failed_transfer']);
+    const [task] = view.unresolved;
+    assert.equal(task.nextStep, 'review');
+    assert.equal(task.transferResult, transferResult);
+    assert.deepEqual(task.callIds, ['first', 'ordinary', 'retry', 'later']);
+    assert.deepEqual(task.history.map(row => row.evidenceId), calls.map(call => call.evidenceId));
+    assert.deepEqual(task.failedTransferCalls,
+      ['first', 'retry', 'later'].map(callId => ({ callId, result: transferResult })));
+    calls.push(structuredClone(calls[2]));
+    assert.equal((await f.snapshot()).version, view.version);
+    calls.at(-1).connectedMs += 1;
+    await assert.rejects(f.snapshot(), held);
+    calls.pop();
+    calls[2].evidenceId = calls[0].evidenceId;
+    await assert.rejects(f.snapshot(), held);
+  }
+});
+
+test('separate blocked and failed calls keep their own outcomes under one office task', async () => {
+  for (const [first, second] of [['blocked', 'failed'], ['failed', 'blocked']]) {
+    const f = officeFixture({ scope: paid });
+    f.source.calls[0].details.transferResult = first;
+    f.source.calls.push(f.call('second', 'service_request', { transferResult: second }));
+    const view = await f.snapshot();
+    assert.equal(view.unresolved.length, 1);
+    assert.equal(view.unresolved[0].transferResult, second);
+    assert.deepEqual(view.unresolved[0].failedTransferCalls, [
+      { callId: 'first', result: first }, { callId: 'second', result: second },
+    ]);
+    assert.deepEqual(view.issues.map(issue => issue.kind), ['failed_transfer']);
+  }
+});
+
+test('a repeat cannot settle or replace uncertain or pending transfer evidence', async () => {
+  const pending = { transferResult: 'pending_readback', transferAttemptId: 'first-leg' };
+  const blocked = { transferResult: 'blocked' }, uncertain = { transferResult: 'uncertain' };
+  for (const [first, second] of [[uncertain, uncertain],
+    [uncertain, blocked], [blocked, uncertain], [pending, blocked], [blocked, pending],
+    [pending, { ...pending, transferAttemptId: 'second-leg' }]]) {
+    const f = officeFixture({ scope: paid });
+    Object.assign(f.source.calls[0].details, first);
+    f.source.calls.push(f.call('second', 'service_request', second));
+    await assert.rejects(f.snapshot(), held);
+  }
+});
+
 test('a carrier answer or a caller-supplied success cannot substitute for the exact bridge readback', async () => {
   const f = officeFixture({ scope: paid });
   const row = f.source.calls[0].details;

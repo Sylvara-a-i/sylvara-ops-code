@@ -47,6 +47,16 @@ and the two office roles in the authenticated host. Preserve the original
 signed after-hours case, paid settings and historical receipts. Neither
 a tablet selection nor a legacy Form 2 receipt grants this scope.
 
+Before inactive staging, use [reviewPilotStaging](lib/pilot-intake.js).
+The authenticated host supplies the operator, report and notice references
+and records its own start and finish times around a fresh permission read.
+Compare the signed setup and its creation record with the separate signature
+readback. Check the signed window on the shop's calendar. A future start can
+pass this comparison. Never substitute a projected activation time for the
+current review time. A null result leaves setup on hold. An `intake_matched`
+result grants no authority. Keep the route inactive, require separate
+approval and read permission again after that approval at activation.
+
 Use the [shared priority rules](lib/coverage-rules.js) for both profiles.
 Preserve older paid references with their original grammar. Bind the new
 route to office and on-call conditions, actual voicemail timing, verified
@@ -169,6 +179,13 @@ request identity. Corrections and spam review do not change the count or
 duration of accepted connections. Keep work without a confirmed contact
 in the review queue. Office-recorded bookings are staff outcomes only.
 
+On a paid line, blocked and failed transfers for one issue can leave one
+open task with multiple attempts. Preserve all call IDs. When present,
+`failedTransferCalls` lists each affected call and its separate outcome.
+Check the original legs before acting on conflicting or pending evidence.
+At the next office check confirm the backup can still claim other overdue
+work. A booking on another request leaves the unsuccessful transfer open.
+
 For a new Development reader, pass `callSource: 'canonical'` to
 `createOfficeFollowThrough`. Use only the nine required analysis fields
 from the call worker and the reviewed non-service reason. Never project
@@ -261,6 +278,14 @@ approved before routing anything.
    After a policy change, retain the link for staff to recheck. Exclude the
    visit from confirmed totals until both systems independently agree again.
    A prior link cannot authorize another attempt or confirm a booking.
+   If staff cancel a visit or mark it missed, return the read-only
+   reconciliation result carrying `reversal` to the office reader.
+   Match the staff change to the original visit and require the calendar
+   and CRM to agree on that status. For this exercise a missed visit
+   requires a staff event at or after the scheduled end. Verify the
+   actual pairing's staff attribution and timing rules before use.
+   Keep conflicting results with the office. Check that a corrected
+   contact survives and that a later office closure stays closed.
 4. Check [human acceptance and carrier bridge](lib/launch-transfer.js)
    against the exact call, destination and schedule. An accepted transfer
    does not establish a booking. Keep contradictory results open for one

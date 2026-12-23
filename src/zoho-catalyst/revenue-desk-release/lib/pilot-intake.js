@@ -10,6 +10,7 @@ const labels = { AfterHoursOnly: 'After hours', NoAnswerOverflowOnly: 'Daytime o
 const roles = ['Dispatcher', 'Office manager', 'Owner', 'On-call lead'];
 const due = { next_opening: 'Next opening', staffed_30: 'Within 30 staffed minutes', staffed_60: 'Within one staffed hour' };
 const fallback = { human: 'A person', voicemail: 'Voicemail', human_then_voicemail: 'Person, then voicemail' };
+const maxEvidenceAgeMs = 5 * 60 * 1000;
 const time = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
 const matches = (value, expected) => exact(value, Object.keys(expected)) && same(value, expected);
 
@@ -50,9 +51,9 @@ function confirmedChoices(plan, choice) {
 
 // Absolute bounds distinguish repeated local minutes. The approved date is
 // the shop's date, even when the UTC date changes inside the start window.
-function approvedStart(plan, window, startedAt) {
-  return exact(window, ['date', 'from', 'until']) && [window.from, startedAt, window.until].every(time)
-    && window.from <= startedAt && startedAt < window.until
+function approvedWindow(plan, window) {
+  return exact(window, ['date', 'from', 'until']) && time(window.from) && time(window.until)
+    && window.from < window.until
     && localWindow(plan.businessHours, window.from).date === window.date
     && localWindow(plan.businessHours, window.until - 1).date === window.date;
 }
@@ -62,9 +63,10 @@ function approvedStart(plan, window, startedAt) {
  * A walkthrough selection is never a submission. The activation reviewer still
  * authenticates the approval and checks the actual route and first start.
  */
-function verifyPilotIntake(plan, intake, signed, verified, startedAt) {
+function matchesIntake(plan, intake, signed, verified, at) {
   try {
-    if (!isPilotSchedule(plan) || !exact(intake, ['confirmation', 'permission', 'submission', 'creation'])) return false;
+    if (!isPilotSchedule(plan) || !time(at)
+      || !exact(intake, ['confirmation', 'permission', 'submission', 'creation'])) return false;
     const { confirmation, permission, submission, creation } = intake;
     const { scope, version, journeyRef, dealRef, routeRef, setupRevision } = plan;
     if (!exact(signed, ['version', 'scope', 'journeyRef', 'dealRef', 'routeRef', 'reportRef', 'noticeRef', 'signedRef', 'signedAt'])
@@ -79,7 +81,8 @@ function verifyPilotIntake(plan, intake, signed, verified, startedAt) {
 
     if (!exact(confirmation, ['source', 'operatorRef', 'confirmedAt', 'routeRef', 'setupRevision', 'choice', 'window'])
       || confirmation.source !== 'operator_confirmed_setup' || confirmation.routeRef !== routeRef
-      || confirmation.setupRevision !== setupRevision || !approvedStart(plan, confirmation.window, startedAt)
+      || confirmation.setupRevision !== setupRevision || !approvedWindow(plan, confirmation.window)
+      || at >= confirmation.window.until
       || !confirmedChoices(plan, confirmation.choice)) return false;
     const { operatorRef, confirmedAt, choice, window } = confirmation;
     if (!exact(permission, ['source', 'status', 'action', 'scope', 'journeyRef', 'dealRef', 'routeRef',
@@ -93,7 +96,7 @@ function verifyPilotIntake(plan, intake, signed, verified, startedAt) {
     if (!refs.every(reference) || new Set(refs).size !== refs.length || !exact(permission.scope, Object.keys(scope))
       || ![validFrom, confirmedAt, verifiedAt, observedAt, validUntil].every(time)
       || !(validFrom <= confirmedAt && confirmedAt <= signedAt && signedAt <= verifiedAt
-        && verifiedAt <= observedAt && observedAt <= startedAt && startedAt < validUntil)
+        && verifiedAt <= observedAt && observedAt <= at && at < validUntil && window.from < validUntil)
       || !same(permission, { source: 'independent_permission_readback', status: 'current',
         action: 'approve_callback_test', scope, journeyRef, dealRef, routeRef, signerRef, permissionRef,
         operatorRef, validFrom, validUntil, observedAt })) return false;
@@ -112,4 +115,28 @@ function verifyPilotIntake(plan, intake, signed, verified, startedAt) {
   } catch { return false; }
 }
 
-module.exports = { verifyPilotIntake };
+/**
+ * Inspect the signed scope before staging. The trusted host brackets a new
+ * permission read with its own clock. Report the signed window, never a
+ * projected start, stage command or grant to answer the line.
+ */
+function reviewPilotStaging(plan, record, context) {
+  if (!exact(record, ['intake', 'signed', 'verified'])
+    || !exact(context, ['operatorRef', 'reportRef', 'noticeRef', 'readStartedAt', 'reviewedAt'])) return null;
+  const { intake, signed, verified } = record;
+  const { operatorRef, reportRef, noticeRef, readStartedAt, reviewedAt } = context;
+  if (!time(readStartedAt) || !matchesIntake(plan, intake, signed, verified, reviewedAt)
+    || operatorRef !== intake.confirmation.operatorRef || reportRef !== signed.reportRef || noticeRef !== signed.noticeRef
+    || readStartedAt < verified.verifiedAt || readStartedAt > intake.permission.observedAt
+    || reviewedAt - readStartedAt > maxEvidenceAgeMs) return null;
+  return Object.freeze({ status: 'intake_matched', routeRef: plan.routeRef, reviewedAt,
+    window: Object.freeze({ ...intake.confirmation.window }), liveAuthority: false });
+}
+
+// Starting service additionally requires the actual first start inside the
+// signed window. An earlier intake review cannot satisfy this check.
+function verifyPilotIntake(plan, intake, signed, verified, startedAt) {
+  return matchesIntake(plan, intake, signed, verified, startedAt) && intake.confirmation.window.from <= startedAt;
+}
+
+module.exports = { reviewPilotStaging, verifyPilotIntake, maxEvidenceAgeMs };

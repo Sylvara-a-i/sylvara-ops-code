@@ -55,6 +55,34 @@ test('even a zero-call week needs a new return call separate from setup probes a
   assert.equal((await empty.review()).totals.connectedCalls, 0);
 });
 
+test('the restored call cannot reuse audience permission or a connected or disconnected admission', async () => {
+  const flow = run();
+  const connected = await flow.admit(1, 19, 'direct');
+  await flow.settle(connected, 'likely_spam');
+  const dropped = await flow.admit(2, 20, 'direct');
+  await flow.settle(dropped, null);
+  const { history, audience, review } = await flow.finish();
+  const original = history.returnCheck.callRef;
+  const checkAlias = async (value, name) => {
+    history.returnCheck.callRef = value;
+    assert.equal(await review(), null, name);
+  };
+  await checkAlias(audience.permissionRef, 'audience permission');
+  for (const { entry } of [connected, dropped]) {
+    for (const key of ['admissionRef', 'consentRef', 'sessionRef', 'legRef', 'permissionRef', 'observedRef']) {
+      await checkAlias(entry.admission[key], key);
+    }
+    await checkAlias(entry.admissionDigest, 'admission digest');
+  }
+  for (const row of flow.f.rows('terminal')) {
+    await checkAlias(JSON.parse(row.EVENT_DATA_JSON).admissionSeal, 'reservation seal');
+  }
+  // The same authorized access may have covered both original calls.
+  assert.equal(connected.entry.admission.permissionRef, dropped.entry.admission.permissionRef);
+  history.returnCheck.callRef = original;
+  assert.equal((await review()).totals.connectedCalls, 1);
+});
+
 test('a quiet week can close only when the last disconnected admission has settled', async () => {
   const empty = await run().finish();
   assert.equal((await empty.review()).totals.connectedCalls, 0);

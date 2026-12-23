@@ -307,12 +307,27 @@ on hold until the discrepancy has been reconciled independently.
    a document or line can change the comparison without changing usage.
    Reconcile the original attempt before any separately approved action.
    The exercise makes no claim about taxes, dispatch, collection or posting.
+6. Keep one local ledger for the comparison group. After reviewing the
+   documents, call `compare.recordDocuments(input, result.comparisonRevision)`
+   separately on a writable connection. The comparison itself is read-only.
+   The receipt binds opaque keys for the organization, location, agreement,
+   invoice and periods in one transaction. It leaves amounts and provider
+   records untouched. Require `documents_recorded` and compare again before
+   advancing. An identical replay must report `duplicate`.
+
+Initialize the local schema on a writable copy before opening it read-only.
+Preserve the original ledger. A missing prior review or an invoice belonging
+to another period or location holds the renewal. Check the original documents
+and independent history before continuing. Never infer ownership from a
+matching amount, delete a receipt to clear a conflict or retry a provider
+action to repair a local comparison.
 
 For a local exercise, run `node --test test/launch-agreement.test.js
 test/launch-usage-warnings.test.js test/launch-pending-review.test.js` from
 `revenue-desk-release` in one command. Compare a busy period with a quieter
-renewal, then change one setup decision or one invoice line. The mismatch
-must withhold the result. Keep the existing paid parser and receiver
+renewal, then change one setup decision or one invoice line. Reopen the
+ledger and reuse the earlier invoice for a different month's base. Each
+mismatch must withhold the result. Keep the existing paid parser and receiver
 unchanged and retain the ledger for reconciliation if a check fails.
 
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
