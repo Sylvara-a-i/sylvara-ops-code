@@ -101,14 +101,21 @@ function bindSession(session, binding, calls, legs, observedAtMs) {
     && parent.end === second(carrierEndedAtMs) && sip.start >= second(consentAtMs)
     && sip.end <= parent.end, 'timing');
   legs.push(parent.item, sip.item);
+  // Preserve the original identity for sessions without a transfer.
+  const legEvidence = [sipSid, sipSeconds, transferSid, parentSeconds];
   if (transferSid) {
     const transfer = takeLeg(calls, transferSid, parentSid, observedAtMs);
-    requireEvidence(transfer.start >= second(handoffAtMs) && transfer.end <= parent.end, 'timing');
+    // Human acceptance must follow connection. A start in the same carrier
+    // second is possible only if acceptance is later than its first instant.
+    requireEvidence(transfer.start >= second(connectedAtMs) && transfer.start < handoffAtMs
+      && transfer.end >= second(handoffAtMs) && transfer.end <= parent.end
+      && Number(transfer.item.duration) >= Math.floor((transfer.end - handoffAtMs) / 1000), 'timing');
+    legEvidence.push(transfer.item.duration);
     legs.push(transfer.item);
   }
   // Prices can arrive late. Freeze leg identity and the confirmed durations
   // for this revision without making a price change a customer correction.
-  const carrierLegsKey = opaque('legs', [sipSid, sipSeconds, transferSid, parentSeconds].join(':'));
+  const carrierLegsKey = opaque('legs', legEvidence.join(':'));
   return Object.freeze({ ...session, scope: Object.freeze({ ...session.scope }),
     carrierParentKey: opaque('parent', parentSid), carrierLegsKey });
 }
