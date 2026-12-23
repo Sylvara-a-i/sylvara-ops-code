@@ -72,6 +72,67 @@ function emptyMonth(options) {
   return { ...month(scenario), observedAtMs: scenario.period.endMs + 1 };
 }
 
+test("an unposted comparison reads the closed activation or renewal without claiming usage or a document", t => {
+  for (const initial of [true, false]) {
+    const { db, reviewMonth, reviewUnpostedMonth, reviewInvoicedMonth, observeInvoice } = setup(t);
+    const scenario = input({ plan: "Launch" });
+    scenario.smsRecords = [];
+    const batch = month(scenario);
+    // Move the greeting inside service for the activation case.
+    if (initial) {
+      const row = call("synthetic_call", 15 * 60000, january.startMs + 60000);
+      batch.snapshot.service.startedAtMs = january.startMs;
+      batch.scenario.records = [row];
+      batch.snapshot.voice.sessions = [session(row)];
+    }
+    const check = () => reviewUnpostedMonth(batch, "new_document");
+    const early = reviewMonth(batch);
+    assert.equal(early.status, "pending_invoice_review");
+    hold(check(), "invoice_month_unverified");
+    batch.observedAtMs = january.endMs + 1;
+    hold(check(), "snapshot_revision_conflict");
+    assert.equal(reviewMonth(batch).added, 0);
+    db.exec("PRAGMA query_only=ON");
+    const result = check();
+    noncharging(result);
+    assert.equal(result.status, "pending_invoice_review");
+    assert.deepEqual(result.monthlyVoice, early.monthlyVoice);
+    assert.equal(result.invoiceItems.unobserved, 1);
+    assert.deepEqual(check(), result);
+    hold(reviewInvoicedMonth(batch, "new_document", []), "invoice_month_unverified");
+    db.exec("PRAGMA query_only=OFF");
+    assert.equal(observeInvoice(invoice(1, "lost_response")).state, "lost_response");
+    batch.observedAtMs = january.endMs + 101;
+    reviewMonth(batch);
+    hold(check(), "invoice_month_unverified");
+    assert.equal(observeInvoice(invoice(2, "pending")).state, "pending");
+    batch.observedAtMs = january.endMs + 201;
+    reviewMonth(batch);
+    hold(check(), "invoice_month_unverified");
+    assert.equal(observeInvoice(invoice(3, "invoiced", "new_document")).state, "invoiced");
+    batch.observedAtMs = january.endMs + 301;
+    reviewMonth(batch);
+    hold(check(), "invoice_already_bound");
+    hold(reviewUnpostedMonth(batch, "different"), "invoice_month_unverified");
+  }
+});
+
+test("an unposted comparison cannot clear fractional holds or admit other plans and channels", t => {
+  const { reviewMonth, reviewUnpostedMonth } = setup(t);
+  for (const options of [{ plan: "Growth" }, { plan: "Launch", frequency: "annual" }, { plan: "Launch" }]) {
+    const batch = { ...month(input(options)), observedAtMs: january.endMs };
+    if (options.frequency || options.plan !== "Launch") batch.scenario.smsRecords = [];
+    hold(reviewUnpostedMonth(batch, "candidate"), "invoice_month_unverified");
+  }
+  const scenario = input({ plan: "Launch" });
+  scenario.smsRecords = [];
+  scenario.records = [call("first", 30000), call("second", 30000, january.startMs + 60000)];
+  const batch = { ...month(scenario), observedAtMs: january.endMs };
+  assert.equal(reviewMonth(batch).monthlyVoice.minutes, 1);
+  hold(reviewUnpostedMonth(batch, "candidate"), "fractional_voice_rounding_unresolved");
+  hold(reviewUnpostedMonth(batch, ""), "invoice_observation_invalid");
+});
+
 test("a first base can be compared before month end only against the recorded activation and current reads", t => {
   const { db, reviewMonth, reviewInitialBase, reviewEmptyMonth } = setup(t);
   const first = emptyMonth();
@@ -483,6 +544,44 @@ test("an activation retains the same acceptance, start and entry evidence across
   hold(next.reviewMonth(replaced), "activation_history_conflict");
   assert.equal(next.reviewMonth(february).added, 2);
   assert.equal(reopen().reviewMonth(month()).added, 0);
+});
+
+test("a paid acceptance survives reopen and cannot replace historical proof or drift between reads", t => {
+  const attach = batch => {
+    batch.snapshot.service.paidAcceptanceId = "separate_acceptance";
+    return batch;
+  };
+  for (const prepare of [value => value, reviewedTest]) {
+    const reopen = persistentLedger(t);
+    const first = attach(month()), following = attach(nextMonth());
+    prepare(first.snapshot);
+    prepare(following.snapshot);
+    for (const invalid of [null, "", first.snapshot.entry.evidenceKey, first.snapshot.service.activationReference,
+      first.snapshot.service.subscriptionKey]) {
+      const bad = structuredClone(first);
+      bad.snapshot.service.paidAcceptanceId = invalid;
+      hold(reopen().reviewMonth(bad), "paid_service_unverified");
+    }
+    assert.equal(reopen().reviewMonth(first).added, 2);
+    const later = reopen();
+    for (const change of [s => { delete s.paidAcceptanceId; }, s => { s.paidAcceptanceId = "replacement"; }]) {
+      const altered = structuredClone(following);
+      change(altered.snapshot.service);
+      hold(later.reviewMonth(altered), "activation_history_conflict");
+    }
+    const { billing } = following.snapshot;
+    for (const row of [following.mapping, billing.subscription, billing.subscriptionPages[0].items[0]]) {
+      row.paidAcceptanceId = "different";
+      hold(later.reviewMonth(following), "subscription_read_conflict");
+      row.paidAcceptanceId = "separate_acceptance";
+    }
+    assert.equal(later.reviewMonth(following).added, 2);
+    assert.equal(reopen().reviewMonth(first).added, 0);
+  }
+  const historical = persistentLedger(t);
+  assert.equal(historical().reviewMonth(month()).added, 2);
+  hold(historical().reviewMonth(attach(nextMonth())), "activation_history_conflict");
+  assert.equal(historical().reviewMonth(nextMonth()).added, 2);
 });
 
 test("late records amend January, never consume a second allowance or change February", t => {

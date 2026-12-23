@@ -257,6 +257,64 @@ outside Git.
   [first invoice check](../../revenue-desk-release/README.md#first-invoice-check)
   separately verifies the observed dispatch and accounting evidence.
 
+### Monthly agreement and manual pending review
+
+The [Launch agreement](../../revenue-desk-release/lib/launch-agreement.js)
+binds the location, deployment, qualifying business, entry path, activation,
+accepted terms and separate setup decision in a shared synthetic ledger.
+New rows retain the base, allowance, rate, revision and original period
+alongside the setup decision and scoped references. A reused deployment
+or conflicting billing owner cannot consume a setup allowance. Compare the stored
+facts with the independent acceptance and subscription on renewal.
+Keep the original database when reopening. Do not migrate or replace
+unmatched decisions. Synthetic anniversary checks use a UTC convention.
+The subscription, allowance and history must agree on each full period.
+A schedule change cannot begin a new one. Missing, interrupted or changed
+service needs separate review.
+
+The monthly ledger keeps conflicting provider observations for review.
+A later matching read cannot erase the disagreement. Only the original
+agreement determines the accepted price. Keep the invoice comparison
+on hold until the discrepancy has been reconciled independently.
+
+1. Match the independent paid acceptance ID from service start through
+   renewal. Keep it separate from qualification or Results Review, the
+   setup or quote, the subscription and the activation. Compare the setup
+   agreement independently, even for included work. A later setup needs
+   an agreed fee or its own approved quote. No blanket later fee is assumed.
+   Resolve ties and verify the complete order of qualifying decisions
+   independently before relying on inclusion. A ledger without original
+   decision times or accepted details can replay its old receipts but
+   cannot grant new setups.
+2. During the period, [warning previews](../../revenue-desk-release/lib/launch-usage-warnings.js)
+   compare exact connected duration with reviewed thresholds. They suppress
+   repeated and superseded levels. They have no address, text or sender.
+3. Record the complete closed period with `reviewMonth`. The ledger keeps
+   a price fingerprint for each eligible unposted snapshot. Do not recreate
+   a missing earlier price by reversing the latest correction.
+4. The [pending comparison](../../revenue-desk-release/lib/launch-pending-review.js)
+   models a separate initial document, a pending base for the following
+   period and usage for the prior closed period. This is one synthetic
+   convention awaiting provider verification. Check every line and the
+   complete approved setup on the initial document only. The read-only
+   `reviewUnpostedMonth` requires the listed amount to match the observed
+   revision. A correction can show a difference for human review only.
+   An unexplained amount, prior submission, cancellation, unresolved
+   fraction or ambiguous response stops comparison. Recheck the following
+   period against any existing ownership, price and cancellation records
+   without registering it or allocating any of its usage.
+5. Retain the comparison revision with the independent evidence. Changing
+   a document or line can change the comparison without changing usage.
+   Reconcile the original attempt before any separately approved action.
+   The exercise makes no claim about taxes, dispatch, collection or posting.
+
+For a local exercise, run `node --test test/launch-agreement.test.js
+test/launch-usage-warnings.test.js test/launch-pending-review.test.js` from
+`revenue-desk-release` in one command. Compare a busy period with a quieter
+renewal, then change one setup decision or one invoice line. The mismatch
+must withhold the result. Keep the existing paid parser and receiver
+unchanged and retain the ledger for reconciliation if a check fails.
+
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
 and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).
 Verify organization eligibility, receiver isolation, first-invoice delivery,
