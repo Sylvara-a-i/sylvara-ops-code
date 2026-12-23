@@ -17,6 +17,10 @@ This document retains the plumbing-first product direction and the public commer
 
 Use the [first release criteria](free-revenue-leak-test-release-contract.md#first-release-acceptance)
 for implementation. Prioritize the single-location assisted test and Launch.
+The assisted test remains callback-only.
+Paid Launch requires the [verified appointment and office workflow](free-revenue-leak-test-release-contract.md#paid-workflow).
+The implementation requirement alone grants no access and supplies no evidence
+of availability for an individual company.
 Treat the previous Growth recommendation and package comparisons below as
 historical. Retain the original record without using it to quote a prospect.
 

@@ -1,13 +1,17 @@
 # Free-test preparation and operator walkthrough
 
-Sylvara operator Gabriel owns this pre-call checklist. Updated 2026-12-21.
+Sylvara operator Gabriel owns this pre-call checklist. Updated 2026-12-23.
 It grants no authority to launch, change a provider or spend money.
 
 ## Internal phone qualification
 
-Keep the practice app available and all live routes off. Use revision 2 of
+Keep the practice app available and all live routes off. Use revision 3 of
 the [release criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance).
-Older Telnyx and Retell instructions apply only to their original evidence.
+Preserve revision 2 receipts with their original scope. Older Telnyx and
+Retell instructions apply only to their original evidence. The preliminary
+phone-only check must have no sender. Check one corrected request and zero
+send effects. Step 4's Mail evidence and step 5's device repetitions remain
+necessary for full acceptance. Never expose the operator route for self-service.
 
 1. Before any paid or hosted step, verify the exact isolated project,
    carrier account, authorized caller, approved media, private processing
@@ -37,6 +41,14 @@ Older Telnyx and Retell instructions apply only to their original evidence.
    carriers automatically.
 
 ## Initial assisted release
+
+Keep the trial after hours and callback-only. An accepted repeat or spam
+call consumes one connection. An event replay consumes none. Link the same
+issue to one request after verification, preserve corrections and show the
+owner, backup, due time and next step. Keep unknown outcomes visible in the
+Results Review. A paid [appointment and linked record](../../../docs/product/free-revenue-leak-test-release-contract.md#paid-workflow)
+require separate acceptance and a verified paid configuration. No test record,
+approval or installation can grant that access.
 
 Follow the [first release criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance).
 For v0.5 use Route A only. Keep public Route B closed. The two-route G1 ledger,

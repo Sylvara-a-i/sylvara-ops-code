@@ -10,7 +10,11 @@ Approval alone never activates the route or starts the clock. The clock begins o
 
 ## First release acceptance
 
-Use `release_acceptance` in the JSON contract for the three product checkpoints.
+Use revision 3 of `release_acceptance` in the JSON contract for the three
+product checkpoints. Earlier receipts stay attached to their original
+revision. A previous callback or handoff cannot establish a paid booking.
+The unchanged `out_of_scope` list limits the existing installation. Paid
+operations remain disabled and require separate qualification.
 The installation profile covers a smaller, inactive Development installation.
 Both profiles retain the old physical surfaces. Regenerate the manifest from
 the reviewed revision and compare the installed artifact independently before
@@ -22,7 +26,7 @@ using it. Prior installation receipts describe only the old scope.
   Verify carrier permission before the first agent audio and independently join
   the session, leg, controller and conversation to terminal and intake evidence.
   A transfer also requires independent proof of the bridge and other leg.
-  In revision 2 the disabled candidate uses Twilio Programmable Voice and
+  The disabled candidate introduced in revision 2 uses Twilio Programmable Voice and
   GPT-Live 1.2 over encrypted SIP. One shared Render service supervises the
   session and tools. Catalyst owns assignment, consent, admission, intake,
   dispatch and reconciliation. The carrier plays the complete notice before
@@ -32,13 +36,19 @@ using it. Prior installation receipts describe only the old scope.
   Neither a physical key-release test nor a routine conference is required.
   Keep the Telnyx fallback and Retell history disabled. Preserve their
   original contracts and evidence. Test expiry while a previously admitted
-  call settles. Show only the current visit on the iPad.
+  call settles. Show only the current visit on the iPad. A preliminary phone
+  check without Mail cannot satisfy the full delivery requirement. Keep all
+  demonstrations isolated from real appointment systems.
 - **v0.5** accepts assisted Route A. Preserve public Route B under historical G1
   and keep public sharing closed. Reuse the original conversion for the
   internal Journey. Require the native signed submission, independent V3
   verification, inactive staging, configuration approval and fresh activation
-  readback in order. Qualify After Hours Only first. Test originating-provider
-  timing, staff-answer suppression and restoration before adding overflow.
+  readback in order. This test is callback-only and after hours only. The
+  broader legacy runtime options do not extend this release. Count each
+  accepted connection once, including repeat and suspected spam calls. Link
+  a verified repeat to the original open request. Name the callback owner
+  and backup. Review staff outcomes against a comparable baseline and
+  preserve unknowns. Do not infer revenue from an unanswered request.
   Stop must close AI admission immediately. Keep restoration pending until
   an independent check confirms the original handling. Preserve the signed
   report destination and window through the full test and private handoff.
@@ -47,8 +57,41 @@ using it. Prior installation receipts describe only the old scope.
   review. Both require separate paid acceptance. Qualify a second company on
   the same release. Reconcile usage manually against the pending invoice when
   that workflow is proven. Qualify the initial invoice and existing webhook
-  effects before any subscription action. Calendar, portal, booking and
-  automated usage posting remain outside this first Launch.
+  effects before any subscription action. Require the [paid workflow](#paid-workflow)
+  below for both origins. Public scheduling, general calendar synchronization,
+  a client portal, automated outreach and automatic usage posting stay deferred.
+
+### Paid workflow
+
+1. Verify each supported routing mode against the actual carrier. Check local
+   time, holidays, simultaneous callers, staff pickup, loops and restoration.
+   Leave unsupported modes off. Exercise two companies at once on one build.
+2. Separate likely spam, sales calls and wrong numbers from actionable
+   requests. Allow corrections without dropping a connection from usage.
+3. Confirm intent, corrected contact, area, property, job and timing. Keep
+   existing visits with the dispatcher. Escalate sensitive and urgent work.
+   Never promise an arrival, dispatch or price.
+4. Qualify one calendar and CRM pairing for approved routine work. Offer a
+   currently available window under the approved duration, buffers, hours,
+   travel and capacity rules. Require an explicit choice and a fresh check.
+   Protect both the request and slot from simultaneous claims. Save the
+   appointment and linked CRM update once. Preserve staff edits. Confirm a
+   visit only after independent reads match both originals. An estimate stays
+   an estimate. On a partial save, outage or lost reply, assign the exception
+   to the office and reconcile without promising a time or replaying a create.
+5. Verify the approved destination leg, actual bridge and human acceptance
+   before reporting a transfer. Keep unresolved work visible to an owner and
+   backup. The office makes callbacks.
+6. Check unclaimed work, overdue callbacks, failed transfers, uncertain saves
+   and ordinary calls on the agreed schedule. Record the cause, approved
+   change, retest and recurrence. Review counts and unresolved outcomes with
+   the owner monthly. Distinguish office bookings, verified automated visits,
+   completed jobs and confirmed collections. Record absent evidence explicitly.
+
+Stop the affected path on cross-company access, an unauthorized action,
+a false confirmation, a duplicate or unexplained usage. Retain original
+claims, resolve uncertain effects independently and verify the last approved
+configuration before resuming.
 
 The single-Deal setup variant replaces the ordered Composite write only when
 the related records already match the approved prefill. The normal path stays
