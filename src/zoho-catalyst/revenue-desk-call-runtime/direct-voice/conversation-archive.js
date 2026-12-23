@@ -78,25 +78,24 @@ async function authorizeReview(scope, command, eventId, signal) {
     target: Object.freeze({ reviewKey, archiveRef, reviewerRef, deleteAt }) };
 }
 
-// One reservation precedes even a metadata-only disposition. If the insert
-// or its readback is uncertain, reconcile the spent key without another copy.
+// Reserve the exact ciphertext digest and original deletion deadline before
+// insert. A lost response leaves a cleanup obligation, never a confirmed
+// review. Metadata-only dispositions have no separate copy to reconcile.
 async function saveReview(scope, command, eventId, review, archive, signal) {
   const { journal } = scope;
   const { callKey, current, target, seconds } = await authorizeReview(scope, command, eventId, signal);
   checkReview(review, seconds);
   const { reviewKey } = target;
   const status = review.status;
-  check(await journal.claim('review_owner', callKey, { reviewKey, status }, signal));
-  const receipt = { reviewKey, status };
-  if (status === 'review_required') {
-    const record = encrypt(archive, target, review);
+  const record = status === 'review_required' ? encrypt(archive, target, review) : null;
+  const receipt = record ? { reviewKey, status, digest: record.digest, deleteAt: record.deleteAt } : { reviewKey, status };
+  check(await journal.claim('review_owner', callKey, receipt, signal));
+  if (record) {
     await current();
     check(await archive.insertOnce(record, signal) === 'inserted');
     signal.throwIfAborted();
     const rows = await archive.inspect(reviewKey, signal);
     check(same(rows, [record]));
-    receipt.digest = record.digest;
-    receipt.deleteAt = record.deleteAt;
   }
   await current();
   check(await journal.record('review', callKey, receipt, signal));
