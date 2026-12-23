@@ -3,6 +3,26 @@
 [Current acceptance criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
 · [Earlier release checklist](#december-22-2026--release-checklist)
 
+## December 23, 2026 — implementation under acceptance revision 4
+
+**All three releases remain on hold.** Keep the [earlier checks](#december-23-2026--acceptance-revision-4)
+and each signed approval on its original scope. These changes are source
+and offline exercises. They supply no route, new access, customer approval
+or permission to send, book, collect payment or install anything.
+
+| Work | Source and local check | Required independent evidence |
+| --- | --- | --- |
+| Private visit | [#495](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/495) separates office follow-up from the caller’s alternative. The [private role-play](../../src/zoho-catalyst/revenue-desk-call-runtime/prospect-demo/README.md) uses a fictional calendar outside the operator visit. | The [phone-only build](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/direct-delivery.md#private-development-packages) omits Mail and assisted enrollment. It still needs independent exact-key visit and effect readers, each limited to one table, plus a separate check of the reserved settlement Job. Neither a project profile nor a row ID proves those restrictions. Validate consent, supervision, the corrected request and withdrawal. Verify delivery and the actual tablet separately. |
+| Assisted test | [#494](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/494), [#496](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/496) and [#497](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/497) compare signed intake with inactive probes, the original activation, distinct connections and office outcomes. | Verify the original restricted records first. Check every approved shift, owner, backup and alternative. Stop on the original clock or count. Reconcile in-flight calls and prove restoration with the actual next recipient and outcome before a private review. |
+| Paid service | [#499](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/499) and [#500](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/500) bind the selection, office decision, saved appointment and existing job to a separately accepted installation. | Require a reviewed test or direct qualification, separate paid acceptance and verified start. Check the chosen calendar and CRM, conflict handling, staff edits, bridge, backup and second company on the same release. A missing read leaves the office accountable. |
+| Office review | [#501](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/501) checks non-service flags, corrections, overdue work, the backup’s claim and a comparable retest. | Verify the designated person received the alert. Keep the late assignment visible after a booking. Check recurrence and delivery of the owner review. A booking supplies no proof of payment. |
+| Renewal | [#498](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/498) keeps the accepted agreement, setup decision, deployment and service period together. [#502](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/502) separates office leg costs from customer usage. | Compare both the original and pending invoice with authoritative usage. Hold conflicting terms and unknown acknowledgments. Keep notices, posting and plan changes disabled. |
+
+Use the [release checks](../../src/zoho-catalyst/revenue-desk-release/README.md)
+for a rehearsal. Stop the affected path on a mismatch. Preserve original
+claims and completed work, reconcile uncertain results and verify the
+last approved configuration before resuming. Do not widen older receipts.
+
 ## December 23, 2026 — acceptance revision 4
 
 **All releases remain on hold.** The assisted callback test now requires
