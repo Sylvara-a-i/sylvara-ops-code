@@ -67,6 +67,23 @@ The existing practice operator and earlier carrier adapters remain independent.
    separate. The [analytics projection](../sales-demo/analytics-projection.js)
    contains demo timing only and cannot authorize paid usage.
 
+### Incomplete delegated responses
+
+Collect a validated intake item in memory. A [finished function item](https://developers.openai.com/api/docs/guides/live-delegation)
+can arrive before the backend finishes its response. Require the matching
+response completion, consistent usage and fresh permission before saving or
+acknowledging intake. Withdrawal takes effect immediately. A continuation
+needs its own completion.
+
+Exercise a cutoff after the correction and another after the final intake
+item. Check the original journal, handset, outbound commands and settlement.
+Expect no new intake effect from the interrupted response. Keep any valid
+usage subtotal under review. A missing close leaves final usage unknown.
+An interruption after an earlier successful save cannot undo that save.
+Reconcile the original entry without repeating the action. Replace both
+hosts together and verify their policy match with admission off. If either
+host differs, keep the route closed and restore the prior disabled pair.
+
 ## Separate hosts
 
 Use [the raw Node adapter](node-handler.js) before parsing a request or

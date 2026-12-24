@@ -114,6 +114,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     }
     const waitForUsage = drain && phase === 'ready' && !ended;
     phase = 'hold';
+    responses.clear();
     lifetime.abort();
     if (waitForUsage) {
       // Allow only a final readback after Stop, with fresh authorization.
@@ -197,6 +198,17 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
 
   async function respond(frame) {
     const { event, event_id: eventId } = frame;
+    // An interrupted backend can report useful costs even with no usable
+    // output. Keep only correlated subtotals and drain the final voice usage.
+    if (['response.incomplete', 'response.failed', 'response.cancelled'].includes(event.type)) {
+      const pending = responses.get(frame.delegation_id);
+      const result = event.response;
+      if (pending?.started && result?.id === pending.id && result.status === event.type.slice('response.'.length)) {
+        try { backend = addResponse(backend, result.usage); } catch { /* Missing usage stays unknown. */ }
+      }
+      return stop();
+    }
+    if (event.type === 'error') return stop();
     const delegation = token(frame.delegation_id);
     const pending = responses.get(delegation);
     if (event.type === 'response.created') {
@@ -207,34 +219,48 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       check(pending?.id === undefined ? !seenResponses.has(id) : pending.id === id);
       delegations.add(delegation);
       seenResponses.add(id);
-      responses.set(delegation, { id, started: true, called: false });
+      responses.set(delegation, { id, started: true });
       return 'pending';
     }
     check(pending?.started);
     if (event.type === 'response.completed') {
-      const { id, status, usage } = event.response;
-      check(id === pending.id && status === 'completed');
-      backend = addResponse(backend, usage);
-      // A continuation requested during a tool call waits for this response
-      // to end. The original completion cannot settle that second request.
+      const result = event.response;
+      if (result?.id !== pending.id || result.status !== 'completed') return stop();
+      try { backend = addResponse(backend, result.usage); } catch { return stop(); }
+      if (pending.partial || (pending.tool && finalQueued)) return stop();
+      if (pending.tool && await commit(pending, pending.tool) !== 'received') return 'hold';
+      // A continuation must finish independently of the original response.
       if (pending.continuation) responses.set(delegation, { started: false });
       else responses.delete(delegation);
       return 'completed';
     }
-    check(!['error', 'response.incomplete', 'response.failed', 'response.cancelled'].includes(event.type));
     if (event.type !== 'response.output_item.done') return 'ignored';
     const { item } = event;
     if (['message', 'reasoning'].includes(item.type)) return 'ignored';
-    check(item.type === 'function_call' && !pending.called);
+    check(item.type === 'function_call');
+    const withdraw = item.name === 'withdraw_consent';
+    if (!withdraw && (pending.tool || pending.partial)) return stop();
+    if (item.status === 'incomplete' && item.name === 'submit_intake') {
+      pending.partial = true;
+      return 'pending';
+    }
     const callId = token(item.call_id);
     const args = toolArguments(item);
     check(!calls.has(callId));
     calls.add(callId);
-    pending.called = true;
-    const withdraw = item.name === 'withdraw_consent';
+    // Item completion only supplies the bounded arguments. Never wait on a
+    // future frame inside the ordered queue. Withdrawal still acts immediately.
+    const tool = { eventId, callId, name: item.name, args };
+    if (withdraw) return commit(pending, tool);
+    pending.tool = tool;
+    return 'received';
+  }
+
+  async function commit(pending, { eventId, callId, name, args }) {
+    const withdraw = name === 'withdraw_consent';
     try {
       check(await guarded('tool', signal => onTool({
-        sessionId, eventId, callId, name: item.name, args, signal,
+        sessionId, eventId, callId, name, args, signal,
       }), withdraw ? [] : [intake.signal]) === true);
       if (withdraw) return stop();
       // Acknowledgment concerns only the input. It cannot promise delivery.
@@ -249,7 +275,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     } catch {
       // Keep the queued withdrawal observable even when it canceled intake.
       if (!withdraw && intake.signal.aborted) return 'hold';
-      return halt(false);
+      return stop();
     }
   }
 
@@ -262,6 +288,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     // substitute for the independently observed carrier end.
     const verified = phase === 'ready' && reason === 'remote_hangup' && final > 0
       && matchesSession(frame.session, sessionId, session) && !responses.size;
+    responses.clear();
     // Unverified closes, Stop and withdrawal never release text. Drop raw
     // fragments before the first remote write, even on a lost acknowledgment.
     const review = verified && capture && !intake.signal.aborted ? capture.finish(final) : null;
