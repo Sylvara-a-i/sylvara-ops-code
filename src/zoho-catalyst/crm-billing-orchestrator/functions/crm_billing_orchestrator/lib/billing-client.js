@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { matchesBillingPage } = require("./billing-list-page");
 const { HttpBoundaryError, requestJson } = require("./http");
 const {
   TEST_CUSTOMER_PROVISIONING_ACTION,
@@ -52,6 +53,22 @@ function planCode(value) {
     fail("Billing plan code is invalid", { publicCode: "configuration_invalid" });
   }
   return value;
+}
+
+// Never let coercion turn a malformed customer selector into a valid
+// lookup while sending the original (different) value in a create body.
+function subscriptionCustomerId(value) {
+  if (typeof value !== "string" || !RECORD_ID.test(value)) {
+    fail("Billing customer identifier is invalid", { publicCode: "billing_state_invalid" });
+  }
+  return value;
+}
+
+function matchesSubscriptionCustomer(subscription, expected) {
+  if (subscription.customer != null && !plainObject(subscription.customer)) return false;
+  const ids = [subscription.customer_id, subscription.customer?.customer_id]
+    .filter(value => value !== undefined && value !== null && value !== "");
+  return ids.length > 0 && ids.every(value => value === expected);
 }
 
 function reference(value) {
@@ -515,43 +532,53 @@ function createBillingClient(config, {
     return Object.freeze({ plan, addon });
   }
 
-  async function findSubscriptionByReference(deterministicReference) {
+  async function findSubscriptionByReference(deterministicReference, expectedCustomerId) {
     const selectedReference = reference(deterministicReference);
-    const exactMatches = [];
+    const perPage = 200;
+    const seen = new Set();
+    let match = null;
     for (let page = 1; page <= 25; page += 1) {
       const response = await authorizedRequest("/subscriptions", {
         method: "GET",
         headers: { Accept: "application/json" },
         query: {
           reference_contains: selectedReference,
+          filter_by: "SubscriptionStatus.All",
           page: String(page),
-          per_page: "200",
+          per_page: String(perPage),
         },
       });
       if (response.status !== 200) {
         fail("Billing rejected subscription lookup", classifyStatus(response.status, false));
       }
-      const subscriptions = response.json?.subscriptions;
-      const pageContext = response.json?.page_context;
-      if (
-        !Array.isArray(subscriptions) ||
-        subscriptions.some((subscription) => !plainObject(subscription)) ||
-        !plainObject(pageContext) ||
-        typeof pageContext.has_more_page !== "boolean" ||
-        !Number.isInteger(Number(pageContext.page)) ||
-        Number(pageContext.page) !== page
-      ) fail("Billing subscription pagination is incomplete", {
-        ambiguous: true,
-        publicCode: "reconciliation_required",
-      });
-      exactMatches.push(...subscriptions.filter(
-        (subscription) => subscription.reference_id === selectedReference,
-      ));
-      if (exactMatches.length > 1) fail("Billing subscription reference is not unique", {
-        ambiguous: true,
-        publicCode: "reconciliation_required",
-      });
-      if (!pageContext.has_more_page) return exactMatches[0] ?? null;
+      // A null result can lead to creation. Only a complete all-status
+      // search can prove absence, including every non-exact candidate.
+      if (!matchesBillingPage(response.json, "subscriptions", page, perPage)) {
+        throw reconciliationError("Billing subscription pagination is incomplete");
+      }
+      const { subscriptions, page_context: context } = response.json;
+      if (!subscriptions.length && (page > 1 || context.has_more_page)) {
+        throw reconciliationError("Billing subscription continuation is empty");
+      }
+      for (const row of subscriptions) {
+        if (!plainObject(row)
+          || typeof row.subscription_id !== "string" || !RECORD_ID.test(row.subscription_id)
+          || typeof row.customer_id !== "string" || !RECORD_ID.test(row.customer_id)
+          || !matchesSubscriptionCustomer(row, row.customer_id)
+          || typeof row.reference_id !== "string" || row.reference_id.trim() !== row.reference_id
+          || !row.reference_id.includes(selectedReference)
+          || seen.has(row.subscription_id)) {
+          throw reconciliationError("Billing subscription search is inconsistent");
+        }
+        seen.add(row.subscription_id);
+        if (row.reference_id !== selectedReference) continue;
+        if (match) throw reconciliationError("Billing subscription reference is not unique");
+        if (expectedCustomerId !== undefined && row.customer_id !== expectedCustomerId) {
+          throw reconciliationError("Billing subscription customer conflicts with the search");
+        }
+        match = row;
+      }
+      if (!context.has_more_page) return match;
     }
     fail("Billing subscription pagination exceeded the reconciliation bound", {
       ambiguous: true,
@@ -567,8 +594,8 @@ function createBillingClient(config, {
     });
     if (response.status !== 200) fail("Billing rejected subscription readback", classifyStatus(response.status, false));
     const subscription = response.json?.subscription;
-    if (!plainObject(subscription) || String(subscription.subscription_id ?? "") !== selectedId) {
-      fail("Billing subscription readback is incomplete", { publicCode: "billing_state_invalid" });
+    if (response.json?.code !== 0 || !plainObject(subscription) || subscription.subscription_id !== selectedId) {
+      throw reconciliationError("Billing subscription readback is incomplete");
     }
     return subscription;
   }
@@ -584,11 +611,6 @@ function createBillingClient(config, {
       publicCode: "billing_state_invalid",
     });
     id(subscription.subscription_id, "Billing subscription identifier");
-    const returnedCustomerIds = [
-      subscription.customer_id,
-      subscription.customer?.customer_id,
-    ].filter((value) => value !== undefined && value !== null && String(value) !== "")
-      .map(String);
     const originalStartDates = [
       subscription.start_date,
       subscription.starts_at,
@@ -615,7 +637,7 @@ function createBillingClient(config, {
       (Array.isArray(subscription.discounts) && subscription.discounts.length),
     );
     if (
-      returnedCustomerIds.length === 0 || returnedCustomerIds.some((value) => value !== customerId) ||
+      !matchesSubscriptionCustomer(subscription, customerId) ||
       subscription.reference_id !== deterministicReference ||
       String(subscription.product_id ?? "") !== config.paidUsageAddonProductId ||
       !plainObject(subscriptionPlan) || subscriptionPlan.plan_code !== selectedPlanCode ||
@@ -675,7 +697,7 @@ function createBillingClient(config, {
     commercialTerms,
     subscriptionStartDate,
   }) {
-    id(customerId, "Billing customer identifier");
+    subscriptionCustomerId(customerId);
     reference(deterministicReference);
     planCode(selectedPlanCode);
     if (!containsCommercialTerms(config.paidCommercialTerms, commercialTerms)) {
@@ -683,7 +705,7 @@ function createBillingClient(config, {
     }
     await readPaidCatalog(selectedPlanCode, commercialTerms);
 
-    let subscription = await findSubscriptionByReference(deterministicReference);
+    let subscription = await findSubscriptionByReference(deterministicReference, customerId);
     if (!subscription) {
       try {
         const response = await authorizedRequest("/subscriptions", {
@@ -706,7 +728,7 @@ function createBillingClient(config, {
         // The request may have committed. Resolve only through deterministic readback.
       }
       try {
-        subscription = await findSubscriptionByReference(deterministicReference);
+        subscription = await findSubscriptionByReference(deterministicReference, customerId);
       } catch {
         fail("Billing subscription post-create readback is unresolved", {
           ambiguous: true,
@@ -718,8 +740,10 @@ function createBillingClient(config, {
       ambiguous: true,
       publicCode: "reconciliation_required",
     });
-    const readback = await getSubscription(subscription.subscription_id);
     try {
+      // The list and the detail are one readback. A failed detail read
+      // cannot clear the possibility that the original create committed.
+      const readback = await getSubscription(subscription.subscription_id);
       // A second catalog read detects a plan or meter edit racing the subscription create.
       await readPaidCatalog(selectedPlanCode, commercialTerms);
       return verifyPaidSubscription(readback, {
@@ -745,14 +769,14 @@ function createBillingClient(config, {
     commercialTerms,
     subscriptionStartDate,
   }) {
-    const selectedCustomerId = id(customerId, "Billing customer identifier");
+    const selectedCustomerId = subscriptionCustomerId(customerId);
     const selectedReference = reference(deterministicReference);
     planCode(selectedPlanCode);
     if (!containsCommercialTerms(config.paidCommercialTerms, commercialTerms)) {
       fail("Paid commercial terms are invalid", { publicCode: "configuration_invalid" });
     }
     await readPaidCatalog(selectedPlanCode, commercialTerms);
-    const candidate = await findSubscriptionByReference(selectedReference);
+    const candidate = await findSubscriptionByReference(selectedReference, selectedCustomerId);
     if (!candidate) return null;
     const readback = await getSubscription(candidate.subscription_id);
     return verifyPaidSubscription(readback, {
