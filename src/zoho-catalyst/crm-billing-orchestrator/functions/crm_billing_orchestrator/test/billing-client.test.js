@@ -178,7 +178,7 @@ function customerPage(customers, page = 1, hasMorePage = false) {
 }
 
 function subscriptionPage(subscriptions, page = 1, hasMorePage = false) {
-  return { subscriptions, page_context: { page, per_page: 200, has_more_page: hasMorePage } };
+  return { code: 0, subscriptions, page_context: { page, per_page: 200, has_more_page: hasMorePage } };
 }
 
 function clientFor(config, responses, calls = [], operationStore = {
@@ -213,7 +213,7 @@ function paidCreateResponses(config, selectedPlan = "Growth", overrides = {}) {
     jsonResponse(200, subscriptionPage([])),
     overrides.createResponse ?? jsonResponse(201, { subscription: paid }),
     jsonResponse(200, subscriptionPage([paid])),
-    jsonResponse(200, { subscription: paid }),
+    jsonResponse(200, { code: 0, subscription: paid }),
     ...catalogResponses(config, selectedPlan, overrides),
   ];
 }
@@ -416,6 +416,7 @@ test("paid creation sends only the accepted plan, common meter, and no collectio
   });
   assert.equal(result.subscription_id, subscriptionId);
   assert.equal(result.status, "future");
+  assert.equal(calls.filter(({ options }) => options.method === "POST").length, 1);
   const create = calls.find(({ url, options }) => url.endsWith("/subscriptions") && options.method === "POST");
   assert.deepEqual(JSON.parse(create.options.body), {
     customer_id: customerId,
@@ -494,14 +495,115 @@ test("subscription lookup paginates, exact-filters, and rejects duplicate exact 
     jsonResponse(200, subscriptionPage([paid], 2, false)),
   ], calls);
   assert.equal((await client.findSubscriptionByReference(reference)).subscription_id, subscriptionId);
-  assert.equal(new URL(calls[0].url).searchParams.get("page"), "1");
-  assert.equal(new URL(calls[1].url).searchParams.get("page"), "2");
+  assert.equal(calls.length, 2);
+  for (const [index, { url }] of calls.entries()) {
+    assert.deepEqual(Object.fromEntries(new URL(url).searchParams), {
+      reference_contains: reference, filter_by: "SubscriptionStatus.All", page: String(index + 1), per_page: "200",
+    });
+  }
 
   const duplicate = clientFor(config, [jsonResponse(200, subscriptionPage([
     paid,
     { ...paid, subscription_id: "300000000000003" },
   ]))]);
   await assert.rejects(duplicate.findSubscriptionByReference(reference), /not unique/);
+});
+
+test("only a complete subscription search can establish absence before creation", async () => {
+  const config = testConfig();
+  const row = { subscription_id: subscriptionId, customer_id: customerId, reference_id: reference };
+  const near = { ...row, reference_id: reference + "-partial" };
+  const lookup = clientFor(config, [jsonResponse(200, subscriptionPage([]))]);
+  assert.equal(await lookup.findSubscriptionByReference(reference), null);
+  const context = subscriptionPage([]).page_context;
+  const invalid = [
+    { ...subscriptionPage([]), code: 1002 }, { ...subscriptionPage([]), code: undefined },
+    { ...subscriptionPage([]), code: "0" }, { ...subscriptionPage([]), subscriptions: null },
+    ...[{ page: true }, { page: "1" }, { page: 2 }, { per_page: undefined }, { per_page: 1 },
+      { per_page: "200" }, { has_more_page: 0 }].map(change => ({
+      ...subscriptionPage([]), page_context: { ...context, ...change },
+    })),
+    subscriptionPage([], 1, true),
+    subscriptionPage(Array.from({ length: 201 }, (_, n) => ({ ...near, subscription_id: String(10000000 + n) }))),
+    ...[{ subscription_id: undefined }, { subscription_id: [subscriptionId] }, { customer_id: null },
+      { reference_id: undefined }, { reference_id: [reference] }, { reference_id: "unrelated" }]
+      .map(change => subscriptionPage([{ ...near, ...change }])),
+    subscriptionPage([near, near]),
+    subscriptionPage([{ ...row, customer_id: "200000000000002" }]),
+    subscriptionPage([{ ...row, customer: { customer_id: "200000000000002" } }]),
+    subscriptionPage([{ ...row, customer: [{ customer_id: customerId }] }]),
+    subscriptionPage([{ ...row, reference_id: reference + " " }]),
+  ];
+  const continuing = subscriptionPage([near], 1, true);
+  const overLimit = Array.from({ length: 25 }, (_, n) => subscriptionPage([
+    { ...near, subscription_id: String(10000000 + n) },
+  ], n + 1, true));
+  for (const pages of [
+    ...invalid.map(response => [response]),
+    overLimit,
+    [continuing, subscriptionPage([row], 2)],
+    [continuing, subscriptionPage([], 2)],
+    [subscriptionPage([row], 1, true), { ...subscriptionPage([], 2), code: 1002 }],
+  ]) {
+    const calls = [];
+    const client = clientFor(config, [
+      ...catalogResponses(config, "Launch"), ...pages.map(body => jsonResponse(200, body)),
+    ], calls);
+    await assert.rejects(client.ensurePaidSubscription({
+      customerId, deterministicReference: reference, selectedPlanCode: config.paidPlanCodeMap["Launch::Monthly"],
+      commercialTerms: approvedTerms("Launch", "Monthly"), subscriptionStartDate: "2026-09-01",
+    }), error => error.ambiguous === true && error.publicCode === "reconciliation_required");
+    assert.equal(calls.every(({ options }) => options.method === "GET"), true);
+    assert.equal(calls.length, 3 + pages.length);
+  }
+});
+
+test("subscription operations require one canonical customer ID before any provider access", async () => {
+  const config = testConfig();
+  for (const value of [[customerId], Number(customerId)]) {
+    for (const method of ["ensurePaidSubscription", "findVerifiedPaidSubscription"]) {
+      const calls = [];
+      const client = clientFor(config, paidCreateResponses(config, "Launch"), calls);
+      await assert.rejects(client[method]({
+        customerId: value, deterministicReference: reference, selectedPlanCode: config.paidPlanCodeMap["Launch::Monthly"],
+        commercialTerms: approvedTerms("Launch", "Monthly"), subscriptionStartDate: "2026-09-01",
+      }), error => error.publicCode === "billing_state_invalid");
+      assert.equal(calls.length, 0);
+    }
+  }
+});
+
+test("subscription readback cannot turn an ambiguous owner into the expected customer", async () => {
+  const config = testConfig();
+  const paid = subscription(config, "Launch");
+  const calls = [];
+  const reader = clientFor(config, [
+    ...catalogResponses(config, "Launch"), jsonResponse(200, subscriptionPage([paid])),
+    jsonResponse(200, { code: 0, subscription: { ...paid, customer_id: [customerId] } }),
+  ], calls);
+  await assert.rejects(reader.findVerifiedPaidSubscription({
+    customerId, deterministicReference: reference, selectedPlanCode: config.paidPlanCodeMap["Launch::Monthly"],
+    commercialTerms: approvedTerms("Launch", "Monthly"), subscriptionStartDate: "2026-09-01",
+  }), error => error.ambiguous === true && error.publicCode === "reconciliation_required");
+  assert.equal(calls.every(({ options }) => options.method === "GET"), true);
+});
+
+test("failure on either lookup after a possible commit holds the original attempt", async () => {
+  const config = testConfig();
+  const paid = subscription(config, "Launch");
+  for (const [index, status] of [[5, 200], [6, 200], [6, 403]]) {
+    const responses = paidCreateResponses(config, "Launch");
+    responses[4] = new Error("synthetic post-commit timeout");
+    responses[index] = jsonResponse(status, index === 5
+      ? { ...subscriptionPage([paid]), code: 1002 } : { code: 1002, subscription: paid });
+    const calls = [];
+    await assert.rejects(clientFor(config, responses, calls).ensurePaidSubscription({
+      customerId, deterministicReference: reference, selectedPlanCode: config.paidPlanCodeMap["Launch::Monthly"],
+      commercialTerms: approvedTerms("Launch", "Monthly"), subscriptionStartDate: "2026-09-01",
+    }), error => error.ambiguous === true && error.publicCode === "reconciliation_required");
+    assert.equal(calls.filter(({ options }) => options.method === "POST").length, 1);
+    assert.equal(calls.length, index + 1);
+  }
 });
 
 test("an ambiguous paid create is accepted only after complete deterministic readback", async () => {
@@ -566,7 +668,7 @@ test("paid reconciliation rejects unproven or coerced plan and meter quantities 
       const client = clientFor(config, [
         ...catalogResponses(config),
         jsonResponse(200, subscriptionPage([paid])),
-        jsonResponse(200, { subscription: paid }),
+        jsonResponse(200, { code: 0, subscription: paid }),
       ], calls);
       await assert.rejects(client.findVerifiedPaidSubscription({
         customerId,
@@ -592,7 +694,7 @@ test("all approved plans accept only explicit numeric or canonical string one-un
       const client = clientFor(config, [
         ...catalogResponses(config, selectedPlan),
         jsonResponse(200, subscriptionPage([paid])),
-        jsonResponse(200, { subscription: paid }),
+        jsonResponse(200, { code: 0, subscription: paid }),
       ], calls);
       assert.equal((await client.findVerifiedPaidSubscription({
         customerId,
@@ -634,7 +736,7 @@ test("verified paid lookup performs catalog and full subscription readback witho
   const client = clientFor(config, [
     ...catalogResponses(config),
     jsonResponse(200, subscriptionPage([paid])),
-    jsonResponse(200, { subscription: paid }),
+    jsonResponse(200, { code: 0, subscription: paid }),
   ], calls);
   const result = await client.findVerifiedPaidSubscription({
     customerId,

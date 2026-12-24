@@ -1,6 +1,7 @@
 'use strict';
 
 const { performance } = require('node:perf_hooks');
+const { matchesBillingPage } = require('./billing-list-page');
 
 // Private preparation seam, deliberately unwired. The injected readers must be
 // reviewed, fixed-origin/organization GET-only adapters. Their names alone do
@@ -127,10 +128,7 @@ async function collectBillingReadEvidence(input) {
         const response = await read(customers ? 'readCustomerPage' : 'readSubscriptionPage', {
           page, perPage: limits.perPage, ...(!customers ? { filterBy: 'SubscriptionStatus.All' } : {}) });
         counts[customers ? 'customerPages' : 'subscriptionPages'] += 1;
-        const context = response.page_context;
-        if (!plain(context) || context.page !== page || context.per_page !== limits.perPage
-          || typeof context.has_more_page !== 'boolean' || !Array.isArray(response[kind])
-          || response[kind].length > limits.perPage) fail('page_unqualified');
+        if (!matchesBillingPage(response, kind, page, limits.perPage)) fail('page_unqualified');
         // Capture only allowlisted primitive fields before any detail await.
         const listed = response[kind].map((row) => {
           if (!plain(row)) fail('malformed_list_item');
@@ -147,7 +145,7 @@ async function collectBillingReadEvidence(input) {
           return { customerId: selectedId, optional };
         });
         // The final page marker is an observation, never atomicity evidence.
-        const hasMore = context.has_more_page;
+        const hasMore = response.page_context.has_more_page;
         if (hasMore && listed.length === 0) fail('empty_continuation_page');
         for (const item of listed) {
           if (!customers) { result.push(item); continue; }
