@@ -2,7 +2,7 @@
 
 const { check } = require('../sales-demo/ledger');
 const { readBody } = require('./http-body');
-const { routes, hangup } = require('./twilio');
+const { routes, refusal } = require('./twilio');
 
 function reply(status, xml = null) {
   return new Response(xml, { status, headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
@@ -39,9 +39,9 @@ function createWebhooks({ base, twilio, incoming, stopped, timeoutMs }) {
       }
       const xml = await twilio(step, packet, signal);
       if (step === 'closed' || step === 'leg') return reply(204);
-      return reply(200, stopped() ? hangup : xml);
+      return reply(200, stopped() ? refusal(step) : xml);
     } catch {
-      return step && step !== 'live' ? reply(200, hangup) : reply(400);
+      return step && step !== 'live' ? reply(200, refusal(step)) : reply(400);
     }
   };
 }

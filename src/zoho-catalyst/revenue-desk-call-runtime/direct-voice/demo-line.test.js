@@ -321,7 +321,7 @@ test('one demo number and project serve two exact signed visits without inheriti
   assert.equal(await live.advance(first.live, second.live, signal()), 'held');
   assert.equal(await first.run('handoff', {}), 'held');
   const restarted = await reload();
-  assert.match(await first.carrier('inbound'), /<Hangup/);
+  assert.equal(await first.carrier('inbound'), '<Response><Reject/></Response>');
   const result = await demonstration(second, restarted, first);
   assert.equal(second.pending.inserts.length, 1);
   assert.equal(result.request.callbackNumber, disputed);
@@ -555,7 +555,7 @@ test('a surviving reservation without the original request cannot release a stop
 test('a delayed inbound Call from the ambiguous opening second does not consume the new visit', async () => {
   const f = fixture('b', undefined, { laterVisit: 40007 });
   const { carrier } = split(f);
-  assert.match(await carrier('inbound'), /<Hangup/);
+  assert.equal(await carrier('inbound'), '<Response><Reject/></Response>');
   f.state.at += 1000;
   f.state.rest = { date_created: new Date(f.state.at).toUTCString() };
   assert.match(await carrier('inbound'), /<Play>/);

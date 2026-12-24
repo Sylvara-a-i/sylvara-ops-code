@@ -63,7 +63,11 @@ async function denied(target, change, afterIngress, status) {
   if (status) assert.equal(res.statusCode, status);
   else assert.ok([400, 403, 405, 503].includes(res.statusCode));
   assert.equal(res.headers['cache-control'], 'no-store');
-  assert.equal(res.body, undefined);
+  if (status === 200) {
+    assert.equal(res.headers['content-type'], 'application/xml; charset=utf-8');
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.equal(res.body.toString(), '<Response><Reject/></Response>');
+  } else assert.equal(res.body, undefined);
   return state.opened;
 }
 
@@ -98,7 +102,32 @@ test('invalid carrier signatures and private role substitutions fail before SDK 
       const key = target === carrier ? 'x-twilio-signature' : 'authorization';
       req.rawHeaders[req.rawHeaders.indexOf(key) + 1] = target === carrier
         ? 'invalid' : 'Bearer ' + (target === control ? operatorLink : link).credential;
-    }, undefined, 403), 0);
+    }, undefined, target === carrier ? 200 : 403), 0);
+  }
+});
+
+test('only the enabled initial carrier POST rejects before answer on startup and read failures', async () => {
+  for (const pathMode of ['public', 'mounted']) {
+    const mount = s => {
+      s.selected.pathMode = pathMode;
+      if (pathMode === 'mounted') s.req.url = '/admit';
+    };
+    for (const fail of [
+      s => { s.selected.sourceRevision = '2'.repeat(40); },
+      s => { s.req.rawHeaders.push('Content-Encoding', 'gzip'); },
+    ]) assert.equal(await denied(carrier, s => { mount(s); fail(s); }, undefined, 200), 0);
+    assert.equal(await denied(carrier, mount, s => { s.at += s.initial.timeoutMs; }, 200), 0);
+    assert.equal(await denied(carrier, s => { mount(s); s.scope = 'user'; }, undefined, 200), 1);
+    for (const change of [
+      s => { s.req.method = 'GET'; },
+      s => { s.req.originalUrl = '/other'; },
+      s => { s.req.url += '?unknown'; },
+      s => { s.req.url += '/notice'; },
+      s => { s.req.url += '/closed'; },
+      s => { s.req.url += '/live'; },
+      s => { s.env.SYLVARA_DEMO_AUTHORITY = 'disabled'; },
+      s => { s.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production'; },
+    ]) assert.equal(await denied(carrier, s => { mount(s); change(s); }), 0);
   }
 });
 
