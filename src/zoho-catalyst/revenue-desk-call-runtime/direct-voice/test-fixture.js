@@ -234,7 +234,9 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     if (result === 'received') {
       const complete = responseId => response('response.completed', { response: { id: responseId, status: 'completed',
         usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10, input_tokens_details: state.inputTokenDetails } } });
-      assert.equal(await complete(id), 'completed');
+      const outcome = await complete(id);
+      if (outcome === 'hold') return outcome;
+      assert.equal(outcome, 'completed');
       if (state.commands.slice(from).some(command => command.type === 'response.create')) {
         const next = id + '_next';
         assert.equal(await response('response.created', { response: { id: next } }), 'pending');
