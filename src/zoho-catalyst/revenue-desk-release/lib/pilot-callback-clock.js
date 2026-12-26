@@ -33,4 +33,15 @@ function pilotCallbackDue(plan, firstSavedAt, staffedThrough) {
   return null;
 }
 
-module.exports = { pilotCallbackDue };
+// Review time can cross a shift boundary. A daytime request must still
+// reach the queue during the shift in which it was received.
+function missedShift(schedule, start, receivedAt) {
+  if (!inWindow(schedule, start)) return false;
+  if (receivedAt - start >= week) return true;
+  for (let at = start - start % minute + minute; at <= receivedAt; at += minute) {
+    if (!inWindow(schedule, at)) return true;
+  }
+  return false;
+}
+
+module.exports = { pilotCallbackDue, missedShift };

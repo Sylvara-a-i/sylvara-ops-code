@@ -12,13 +12,14 @@ const { coverage_policy: policy } = require('../../../../docs/product/free-reven
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
 
-function example(input = proposal()) {
-  const f = rehearsal(input);
-  const { operatorRef, reportRef, noticeRef } = f.context;
+function example(input = proposal(), reviseChoice) {
+  const f = rehearsal(input, undefined, reviseChoice);
+  const { operatorRef, reportRef, noticeRef, expectedIssue } = f.context;
   const { intake, signed, verified } = f.record;
   const record = structuredClone({ intake, signed, verified });
   const reviewedAt = f.record.staged.stagedAt - 1;
-  const context = { operatorRef, reportRef, noticeRef, readStartedAt: reviewedAt - 100, reviewedAt };
+  const context = { operatorRef, reportRef, noticeRef, expectedIssue, readStartedAt: reviewedAt - 100, reviewedAt };
+  record.intake.issuance.observedAt = reviewedAt - 60;
   record.intake.permission.observedAt = reviewedAt - 50;
   return { f, record, context, check: () => reviewPilotStaging(f.plan, record, context) };
 }
@@ -28,7 +29,7 @@ test('future approval can be checked before inactive staging without fabricating
   const { intake, signed, verified } = record;
   const { window } = intake.confirmation;
   assert.ok(context.reviewedAt < window.from);
-  assert.equal(verifyPilotIntake(f.plan, intake, signed, verified, context.reviewedAt), false);
+  assert.equal(verifyPilotIntake(f.plan, intake, signed, verified, context.reviewedAt, context.expectedIssue), false);
   const before = structuredClone(record);
   const result = check();
   assert.deepEqual(result, { status: 'intake_matched', routeRef: f.plan.routeRef,
@@ -45,6 +46,46 @@ test('future approval can be checked before inactive staging without fabricating
   assert.equal(isPilotActivation(result.operatorSummary, f.plan), false);
   assert.equal(reviewPilotActivation(f.plan, record, f.context), null);
   assert.ok(f.review());
+});
+
+test('matching edits to both valid start windows cannot change the original signed scope', () => {
+  const { record, check } = example();
+  assert.ok(check());
+  for (const row of [record.intake.confirmation, record.intake.submission]) {
+    row.window.from += 60000;
+    row.window.until += 60000;
+  }
+  assert.equal(check(), null);
+});
+
+test('staging needs the host-pinned issue and a fresh, independent read at both boundaries', () => {
+  const { f, record, context, check } = example();
+  const { issuance } = record.intake;
+  for (const change of [
+    c => { delete c.expectedIssue; }, c => { c.expectedIssue.issuanceRef = ref(98); },
+    c => { c.expectedIssue.form.formRef = ref(98); }, c => { c.expectedIssue.form.formRevision = ref(98); },
+    c => { c.expectedIssue.draftRef = ref(98); }, c => { c.expectedIssue = issuance; },
+  ]) {
+    const copy = structuredClone(context);
+    change(copy);
+    assert.equal(reviewPilotStaging(f.plan, record, copy), null, String(change));
+  }
+  issuance.observedAt = context.readStartedAt - 1;
+  assert.equal(check(), null);
+  issuance.observedAt++;
+  assert.ok(check());
+  issuance.observedAt = context.reviewedAt + 1;
+  assert.equal(check(), null);
+  issuance.observedAt--;
+  assert.ok(check());
+  f.record.intake.issuance.observedAt = issuance.observedAt;
+  assert.equal(f.review(), null);
+  f.record.intake.issuance.observedAt = f.start - 300001;
+  assert.equal(f.review(), null);
+  f.record.intake.issuance.observedAt++;
+  assert.ok(f.review());
+  f.record.intake.issuance.observedAt = f.start + 1;
+  assert.equal(f.review(), null);
 });
 
 test('staging permission cannot be reused as the fresh check at activation', () => {
@@ -88,9 +129,8 @@ test('the operator can distinguish two timers without receiving staff, line or r
   input.answering = answering(input.coverageMode, 'unanswered', 'either', 'no_answer');
   input.answering.onCall.ringSeconds = 25;
   Object.assign(input.followUp, { deadline: 'staffed_60', fallback: 'human', voicemailRef: null });
-  const { record, check } = example(input);
+  const { record, check } = example(input, choice => { choice.backup.role = 'Dispatcher'; });
   const { confirmation, submission } = record.intake;
-  confirmation.choice.backup.role = submission.choice.backup.role = 'Dispatcher';
   const { operatorSummary: summary } = check();
   assert.deepEqual(summary.staff, { trigger: 'either', ring: '20 seconds' });
   assert.deepEqual(summary.onCall, { trigger: 'no_answer', ring: '25 seconds' });
@@ -110,11 +150,10 @@ test('overnight start days, alert choice and deadline remain detached from the s
   const input = proposal('CustomHours');
   input.customHours.weeklyHours = customTestWeek(['Sunday', 'Monday'], '22:00', '01:00');
   Object.assign(input.followUp, { deadline: 'next_opening', inboxRef: null, fallback: 'voicemail', humanRef: null });
-  const { record, check } = example(input);
+  const { record, check } = example(input, choice => {
+    choice.custom = { days: ['Sun', 'Mon'], from: '22:00', until: '01:00' };
+  });
   const { confirmation, submission } = record.intake;
-  for (const row of [confirmation, submission]) {
-    row.choice.custom = { days: ['Sun', 'Mon'], from: '22:00', until: '01:00' };
-  }
   const { operatorSummary: summary } = check();
   assert.deepEqual(summary.custom, submission.choice.custom);
   assert.ok(Object.isFrozen(summary.custom.days));
@@ -156,7 +195,7 @@ test('permission and the signed shop window must still overlap, with exclusive e
   assert.equal(partial.operatorSummary.permissionEndsInsideWindow, true);
   assert.equal(partial.liveAuthority, false);
   function reviewAt(t) {
-    context.readStartedAt = permission.observedAt = context.reviewedAt = t;
+    context.readStartedAt = permission.observedAt = record.intake.issuance.observedAt = context.reviewedAt = t;
     return check();
   }
   assert.ok(reviewAt(from));

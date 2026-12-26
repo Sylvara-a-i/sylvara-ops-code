@@ -47,15 +47,28 @@ and the two office roles in the authenticated host. Preserve the original
 signed after-hours case, paid settings and historical receipts. Neither
 a tablet selection nor a legacy Form 2 receipt grants this scope.
 
+Before requesting a signature, use [reviewPilotSetupDraft](lib/pilot-intake.js)
+to compare a separate operator entry with the approved plan. Pin the intended
+form and revision independently of the installed legacy form. Show only the
+operator summary in the walkthrough. Keep the private fields and draft
+reference together. No form is issued and no line is opened by this review.
+
+For a separately authorized issuance, preserve the original reference,
+draft, form, opening and expiry outside the submission. Require a fresh
+independent observation of exactly one completed response on the original
+issue. Compare it with the signature and the entry as created. A changed
+time window or corrected field needs new approval even when two copies
+of the changed response agree. Never recreate a missing original.
+
 Before inactive staging, use [reviewPilotStaging](lib/pilot-intake.js).
 The authenticated host supplies the operator, report and notice references
-and records its own start and finish times around a fresh permission read.
+and records its own start and finish times around both fresh reads.
 Compare the signed setup and its creation record with the separate signature
 readback. Check the signed window on the shop's calendar. A future start can
 pass this comparison. Never substitute a projected activation time for the
 current review time. A null result leaves setup on hold. An `intake_matched`
 result grants no authority. Keep the route inactive, require separate
-approval and read permission again after that approval at activation.
+approval and read both the issue and permission again after approval.
 
 Use the [shared priority rules](lib/coverage-rules.js) for both profiles.
 Preserve older paid references with their original grammar. Bind the new
@@ -113,6 +126,22 @@ independent signature check, inactive rehearsal, restoration, approval and
 separate activation to the actual line readback. Check the underlying
 inactive probes, the terminal destinations and a fresh staffed callback
 path before activation. An approval reference alone cannot verify them.
+For the inactive office check, use a fictional request from one staged
+call that actually reached the receptionist. Read the connection and
+end times independently. The save and its verification must occur while
+connected. Match every receipt to the same signed route and call, then
+read the assignment and staffed deadline through the approved office system.
+Verify the owner and backup can each see that same assignment on time.
+For a daytime call, check the shift from receipt of the original call.
+A delayed save must never move the handoff to a later shift.
+If an inbox was selected, match a separate delivery receipt for that
+request and destination. The alert must follow the verified save. A
+queue-only selection requires no inbox evidence and permits no alert.
+Keep request content out of the proof. The signed rehearsal now binds
+those observations and their call. Compare them again during admission.
+Keep older signed records intact. For a new activation, repeat incomplete
+checks and obtain a fresh approval. On a mismatch leave the original
+line in place or use the authorized stop and restoration procedure.
 Keep the rehearsal calls separate from the first returned call after Stop.
 Read the first activation
 independently, including when there are no connected calls. Neither a
@@ -136,6 +165,39 @@ Count a witnessed late pickup for reconciliation and withhold the review.
 Do not substitute an in-process lock. After an uncertain write, reconcile
 the original claim without starting media. Keep disconnected admissions
 for reconciliation without counting them as connected conversations.
+
+Use [createPilotSettlement](lib/pilot-settlement.js) with the same
+activation, original admission and ledger. Call `observe(entry)` at
+pickup using an independent observation of the connected session. Check
+the count immediately, even when the caller is still on the line.
+Keep the released entry with its final pickup window. A refreshed
+permission can shorten the original reservation. An observed late pickup
+still counts against the limit and holds the review.
+Call `settle(entry)` separately on a verified end. A disconnect before
+pickup closes the reservation without a connected call. A terminal report
+alone cannot invent a missing pickup. An existing call can finish after
+Stop. Never extend its test or let a new call in.
+
+The host must independently read the current permission and Stop, and
+enforce the original physical owner, attempt, observation, deadline and
+deployment at commit. Append the terminal and any positive counted key
+atomically. Recheck both from the original sources. A prior attempt
+without a matching result requires reconciliation, even after restart.
+If the connection attempt exists but the pickup or disconnect marker
+cannot be verified, block new claims and pickup. Check this condition
+inside the host's conditional admission and again at actual pickup,
+including when a refreshed consent or Stop read was slow. Do not treat
+an unresolved call as disconnected. A verified pre-pickup disconnect
+uses no allowance even if its separate terminal needs reconciliation.
+For `readState(binding, signal, 'pickup')`, observe the current connected
+call keys, unresolved connection attempts, Stop and permission together.
+Use all positive pickups, including those without a terminal. Do not
+substitute the deployment's settled list. Check the original state at
+both claim and release, with the same conditions at the carrier boundary.
+Settlement uses its own read and can still reconcile existing calls.
+Keep the old route and the test disabled unless the actual storage
+and carrier can enforce these conditions. The local exercise does not
+register a listener or authorize a line, message, booking or charge.
 
 After each save, check [the private queue](lib/pilot-closeout.js)
 with `reviewPilotQueue`. Supply a current snapshot and a separate scoped
@@ -165,11 +227,17 @@ Use [reviewPilotCloseout](lib/pilot-closeout.js) only after admission has
 closed. Reconcile every physical winner and terminal event against the
 original partition. Match the full set of keys with a separately observed
 inventory at closure. An empty page alone cannot establish no activity.
-Check the first subsequent recipient and recheck
-restoration, pending effects, office history and the same report audience.
+Match `history.evidenceRevision` to the activation. Read the first call
+strictly after restoration. Its independent `returnCheck` must identify
+the same scope, line, route, signed setup, activation, evidence revision
+and restoration time. Confirm the original recipient and actual outcome.
+Never reuse an earlier call, setup check, permission or ledger receipt.
+Recheck the pending effects and approved audience, then confirm the office
+record is still current. Older observations without those links remain
+historical. Leave the line off if the switchback cannot be verified.
 Hold any discrepancy for manual review. No delivery, appointment or paid
 conversion follows from this read. To rehearse from this directory, run
-`node --test test/pilot-intake.test.js test/pilot-activation.test.js test/pilot-admission.test.js test/pilot-closeout.test.js`.
+`node --test test/pilot-intake.test.js test/pilot-activation.test.js test/pilot-admission.test.js test/pilot-settlement.test.js test/pilot-closeout.test.js`.
 Inspect the repeat, the unsettled leg, the earlier Stop, an overrun and
 the altered recipient. Try a late Friday overflow call, an approved swap,
 a changed owner and a failed alert. Reconcile missing receipts with the
@@ -519,7 +587,13 @@ For a conversion, run `reviewPilotConversion` in
 approved audience, closure readers, paid location and a separate meeting
 reader. Confirm the meeting was attended after settlement and the actual
 return call on the restored line. Match its Deal, signed test, location,
-recipient and office revision twice. Keep the returned `reviewedTest` in
+recipient and office revision twice. At the review, the authorized host
+can get `pilotCloseoutReference(report)` from the original frozen result.
+Keep that value private. The independent attendance record must return
+the same `closeoutRef`. Never supply it as a hint to the meeting reader.
+A copied report cannot produce the reference. Changing the return call,
+handoff or office record requires a new review even if the totals match.
+Keep the returned `reviewedTest` in
 the private synthetic agreement snapshot. Keep it out of the office report.
 Any changed CRM completion or review time, active test, failed restoration
 or missing attendance keeps the conversion on hold. Direct-paid entry has
@@ -528,7 +602,10 @@ already shows a test in progress or its results, resolve the discrepancy
 before accepting the direct path.
 
 Run `node --test test/pilot-conversion.test.js` to follow an example through
-the restored line and a separate paid acceptance. A report or a meeting
+the restored line and a separate paid acceptance. Swap a receipt between
+two requests or correct a contact during the final audience check. Verify
+the old meeting no longer qualifies and the originals remain intact.
+A report or a meeting
 alone cannot allocate setup. If the decision is uncertain, retain the
 original records, check the authoritative sources and leave service off.
 

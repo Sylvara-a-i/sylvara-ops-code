@@ -5,7 +5,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { exact, records, reference } = require('./carrier-evidence');
 const { traceHandling } = require('./coverage-rules');
 const { validTrace, verifiedLineChecks } = require('./coverage-verification');
-const { verifiedPilotFollowUp } = require('./pilot-follow-up');
+const { verifiedPilotFollowUp, verifiedOfficeRehearsal } = require('./pilot-follow-up');
 const { pilotCallbackDue } = require('./pilot-callback-clock');
 
 const week = 168 * 60 * 60 * 1000;
@@ -72,7 +72,7 @@ function verifiedTests(plan, setup, route, call) {
  * consent, activation and stop rechecks. Never call a carrier here.
  */
 function decidePilotCoverage(plan, evidence, nowMs) {
-  if (!isPilotSchedule(plan) || !time(nowMs) || !exact(evidence, ['callRef', 'call', 'setup', 'route', 'followUp', 'limit'])
+  if (!isPilotSchedule(plan) || !time(nowMs) || !exact(evidence, ['callRef', 'call', 'setup', 'route', 'followUp', 'limit', 'office'])
     || !reference(evidence.callRef) || !validTrace(evidence.call, plan)
     || !exact(evidence.setup, setupFields) || !exact(evidence.route, activationFields)) {
     return hold('evidence_unavailable');
@@ -89,6 +89,11 @@ function decidePilotCoverage(plan, evidence, nowMs) {
   try {
     if (!withinLimits(plan, evidence.limit, route, callRef, nowMs)) return hold('admission_closed');
     if (!verifiedTests(plan, setup, route, call)) return hold('schedule_unverified');
+    const stagedRefs = setup.probes.map(row => (row.trace ?? row).callRef);
+    if (!verifiedOfficeRehearsal(plan, setup, evidence.office,
+      new Set([callRef, setup.signedRef, plan.routeRef, route.activationRef, ...stagedRefs]))) {
+      return hold('office_unverified');
+    }
     if (!verifiedPilotFollowUp(plan, followUp, nowMs) || followUp.observedAt > route.observedAt
       || followUp.paths.some(path => path.testedAt < setup.stagedAt || path.testedAt >= setup.restoredAt)) {
       return hold('follow_up_unverified');

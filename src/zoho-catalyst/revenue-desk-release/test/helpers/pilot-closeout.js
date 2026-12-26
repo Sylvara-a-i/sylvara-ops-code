@@ -41,15 +41,16 @@ function run(input = proposal()) {
   const f = journey(input);
   const { plan, clock, start, readers, deployment } = f;
   const { options, activation } = readers;
-  const { now, receipt, find, seal, keyFor, store, table } = options;
+  const { now } = options;
   const { scope, mainRef, routeRef, followUp } = plan;
   const { ownerId, backupOwnerId } = followUp;
-  const { reportRef, signedRef, binding: { activationRef } } = activation;
+  const { reportRef, signedRef, evidenceRevision, binding: { activationRef } } = activation;
   const desk = officeFixture({ scope, ownerId, backupOwnerId, requestId: ref(70), now });
   const { source } = desk;
   Object.assign(source, { startAt: start, lineRef: mainRef, scheduleRef: routeRef, calls: [] });
   const connections = [];
   const handoffs = [];
+  const pending = [];
   let original = null;
 
   function recordHandoff(callId, sourceEvidenceId, requestId, firstSavedAt, staffedThrough, dueAt) {
@@ -62,29 +63,37 @@ function run(input = proposal()) {
 
   async function admit(index, localHour, kind) {
     const { callRef, offer } = f.arrival(index, localHour, kind);
+    await flush(now());
     const result = await f.host()(callRef);
     assert.equal(result.status, 'admitted');
     assert.equal(result.billingEnabled, false);
     return { entry: result.entry, admittedAt: now(), pickupBefore: result.pickupBefore, offer, callRef };
   }
 
+  // Keep the pickup event on its original clock even if several calls
+  // finish later. The actual settlement operation owns receipts and count.
+  async function flush(until, stop = Infinity) {
+    while (pending.length && pending[0].at <= until) {
+      const { at, entry } = pending.shift();
+      clock.value = Math.max(now(), at);
+      if (now() >= stop) deployment.stoppedAt = iso(stop);
+      assert.equal((await f.settler().settle(entry)).status, 'settled');
+    }
+  }
+
   async function settle(sample, category, delay = 200) {
     const { entry, admittedAt, offer, callRef } = sample;
-    const { admission, admissionDigest, callKey } = entry;
-    const { admissionRef } = admission;
-    const owner = await find(admissionRef);
-    const admissionSeal = seal('committed', owner.ROWID, owner.PAYLOAD_FINGERPRINT);
-    const data = { scope: options.scope, admission, admissionDigest, admissionSeal, callId: null,
-      sourceEvidenceId: null, conversationRef: null, connectedAt: null, endedAt: now() };
+    const { admissionDigest } = entry;
+    let endedAt = now();
     if (category === null) {
-      const proof = { admissionSeal, committedAt: admittedAt };
-      const known = await f.open().read(deployment);
-      await f.open().disconnect(entry, proof, data, known.rows);
+      f.witness(entry, null);
+      f.end(entry, endedAt);
     } else {
       const connectedAt = admittedAt + 200;
       assert.ok(connectedAt < sample.pickupBefore);
       clock.value = Math.max(now(), connectedAt);
-      assert.ok(await f.confirm(entry, connectedAt));
+      f.witness(entry, connectedAt);
+      assert.equal((await f.settler().observe(entry)).status, 'observed');
       const match = f.connections().find(c => c.callRef === callRef);
       const item = { admittedAt, offer, admissionDigest, ...match, connectedMs: 45000 };
       const extra = {};
@@ -104,34 +113,36 @@ function run(input = proposal()) {
       source.calls.push(call);
       const identity = { callId: call.callId, sourceEvidenceId: call.evidenceId };
       connections.push({ ...item, ...identity });
-      Object.assign(data, identity, { conversationRef: match.conversationRef,
-        connectedAt, endedAt: connectedAt + call.connectedMs });
-      deployment.countedCallKeys.push(callKey);
+      endedAt = connectedAt + call.connectedMs;
+      f.end(entry, endedAt, call.callId, call.evidenceId);
     }
-    const terminal = receipt(entry, 'terminal', keyFor('terminal', admissionRef), data,
-      iso(Math.max(data.endedAt, now()) + delay));
-    const saved = await store.insertUnique(table, 'EVENT_KEY', terminal, ['PAYLOAD_FINGERPRINT']);
-    assert.equal(saved.inserted, true);
+    pending.push({ entry, at: Math.max(endedAt, now()) + delay });
+    pending.sort((a, b) => a.at - b.at);
   }
 
   async function finish() {
-    const capped = connections.length >= 25;
-    const automatic = capped ? connections[24].recordedAt : start + week;
+    const { reachedAt } = await f.open().read(deployment);
+    const capped = reachedAt !== null && reachedAt < start + week;
+    const automatic = capped ? reachedAt : start + week;
     const stop = Math.min(automatic, f.held.at ?? Infinity);
     const manualStop = f.held.at === null ? null : { source: 'independent_stop_readback', scope,
       deploymentId: deployment.deploymentId, activationRef, at: f.held.at, reason: 'client_requested_stop' };
     source.endAt = stop;
+    const outstanding = pending.length;
+    await flush(Infinity, stop);
     deployment.stoppedAt = iso(stop);
-    clock.value = Math.max(stop + 90000, now());
+    clock.value = Math.max(stop + 90000, now() + (outstanding ? 1000 : 0));
     const office = await desk.snapshot();
     const restoredAt = stop + 10000;
     const { periodId, version: officeVersion } = office;
     const history = { source: 'independent_readback', access: 'approved', complete: true, scope, periodId,
-      officeVersion, lineRef: mainRef, scheduleRef: routeRef, routeRef, signedRef, activationRef, activeSince: start,
+      officeVersion, lineRef: mainRef, scheduleRef: routeRef, routeRef, signedRef, activationRef, evidenceRevision,
+      activeSince: start,
       stoppedAt: stop, stopReason: stop < automatic ? manualStop.reason : capped ? 'call_limit_reached' : 'seven_day_limit_reached',
       settledAt: now() - 1000, originalRouteRef: plan.answering.restoreRef,
       restoredRouteRef: plan.answering.restoreRef, restoredAt,
-      returnCheck: { source: 'independent_readback', lineRef: mainRef, activationRef, sequence: 1,
+      returnCheck: { source: 'independent_readback', scope: { ...scope }, lineRef: mainRef,
+        routeRef, signedRef, activationRef, evidenceRevision, restoredAt, sequence: 1,
         callRef: ref(700), receivedAt: restoredAt + 500, recipientRef: plan.answering.restoreRef,
         outcome: 'answered', observedAt: restoredAt + 2000 },
       baseline: null, capacity: 'unknown', observedAt: now(), validUntil: now() + 60000, connections,

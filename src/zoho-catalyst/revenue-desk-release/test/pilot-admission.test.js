@@ -56,6 +56,8 @@ test('a signed choice alone, a changed rehearsal or a missing independent permis
     (f, v) => { v.consent.validUntil = f.clock.value; }, (f, v) => { v.consent.legRef = v.consent.sessionRef; },
     (f, v) => { v.consent.scope = { ...f.plan.scope, companyId: 'other' }; },
     (f, v) => { v.offer.setup.probes[0].callRef = ref(99); },
+    (f, v) => { v.offer.office.assignmentRef = ref(98); },
+    (f, v) => { v.offer.office.inbox.receiptRef = ref(97); },
     (f, v) => { v.offer.setup.verifiedAt++; }, (f, v) => { v.offer.route.approvedAt++; },
     (f, v) => { v.offer.route.activeSince++; }, (f, v) => { v.offer.limit.startedAt--; },
     f => { f.deployment.stoppedAt = new Date(f.clock.value).toISOString(); },
@@ -199,6 +201,7 @@ test('a staff pickup, stale observation or changed route after the winning claim
     offer => { offer.call.observedAt--; }, offer => { offer.call.ringStartedAt--; },
     offer => { offer.route.permission = 'revoked'; }, offer => { offer.route.approvedAt++; },
     offer => { offer.setup.probes[0].callRef = ref(91); }, offer => { offer.followUp.ownerId = 'other'; },
+    offer => { offer.office.owner.evidenceRef = ref(95); }, offer => { offer.office.backup = null; },
     () => { throw new Error('unavailable'); },
   ]) {
     const f = journey();

@@ -5,7 +5,7 @@ const { exact, reference } = require('./carrier-evidence');
 const { isPilotSchedule } = require('./pilot-plan');
 const { verifyPilotIntake, maxEvidenceAgeMs } = require('./pilot-intake');
 const { verifiedStagingChecks } = require('./coverage-verification');
-const { verifiedPilotFollowUp } = require('./pilot-follow-up');
+const { verifiedPilotFollowUp, verifiedOfficeRehearsal } = require('./pilot-follow-up');
 const { pilotCallbackDue } = require('./pilot-callback-clock');
 const { sha256, canonicalJson } = require(
   '../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/analytics-outbox');
@@ -30,41 +30,44 @@ function pilotDeploymentId(plan) {
 
 // Keep the proof stable across independent refreshes. Timestamps on the
 // original probes and the verified destination paths remain in the proof.
-function rehearsalReference({ setup, followUp, route }) {
-  return digest('assisted-checks/3', setup.version, setup.routeRef, setup.afterHoursCheckAt,
-    setup.line, setup.probes, followUp.paths, route.verifiedConcurrency);
+function rehearsalReference({ setup, followUp, route, office }) {
+  return digest('assisted-checks/4', setup.version, setup.routeRef, setup.afterHoursCheckAt,
+    setup.line, setup.probes, followUp.paths, route.verifiedConcurrency, office);
 }
 
 // Verify the signed reference against the original probes before accepting
 // activation. A quiet week might never produce an offer to check them again.
 function verifyRehearsal(plan, record) {
   const { checks, staged, commit, signed, line, intake } = record;
-  check(exact(checks, ['source', 'setup', 'route', 'followUp']) && checks.source === 'independent_readback');
+  check(exact(checks, ['source', 'setup', 'route', 'followUp', 'office']) && checks.source === 'independent_readback');
   const { setup, route, followUp } = checks;
   const at = commit.startedAt;
   const reserved = new Set([plan.mainRef, plan.numberRef, plan.routeRef, plan.setupRevision,
     plan.journeyRef, plan.dealRef, plan.answering.safeRef, plan.answering.urgentRef, plan.answering.restoreRef,
     plan.answering.staff?.targetRef, plan.answering.onCall?.targetRef, plan.followUp.inboxRef,
     plan.followUp.humanRef, plan.followUp.voicemailRef, signed.signedRef, signed.noticeRef, signed.reportRef,
-    commit.activationRef, line.readbackRef, staged.deploymentId, staged.evidenceRef, intake.permission.permissionRef]);
+    commit.activationRef, line.readbackRef, staged.deploymentId, staged.evidenceRef, intake.permission.permissionRef,
+    intake.permission.operatorRef, intake.creation.signerRef, intake.creation.entryRef, intake.creation.signatureRef,
+    signed.issuanceRef, signed.draftRef, intake.creation.formRef, intake.creation.formRevision]);
   check(exact(setup, ['version', 'routeRef', 'afterHoursCheckAt', 'line', 'probes'])
     && exact(route, ['verifiedConcurrency']) && setup.version === plan.version && setup.routeRef === plan.routeRef
     && verifiedStagingChecks(plan, { ...setup, stagedAt: staged.stagedAt, restoredAt: staged.restoredAt },
       at, route.verifiedConcurrency, reserved)
     && verifiedPilotFollowUp(plan, followUp, at) && followUp.observedAt >= line.observedAt
     && followUp.paths.every(step => staged.stagedAt <= step.testedAt && step.testedAt < staged.restoredAt)
-    && pilotCallbackDue(plan, at, followUp.staffedThrough) !== null
-    && rehearsalReference(checks) === staged.evidenceRef);
+    && pilotCallbackDue(plan, at, followUp.staffedThrough) !== null);
   for (const sample of setup.probes) reserved.add((sample.trace ?? sample).callRef);
+  check(verifiedOfficeRehearsal(plan, { ...setup, signedRef: signed.signedRef, restoredAt: staged.restoredAt },
+    checks.office, reserved) && rehearsalReference(checks) === staged.evidenceRef);
   return reserved;
 }
 
 // Sign the exact customer decision and inactive rehearsal together. Opaque
 // references have no meaning without independently authenticated readers.
 function stagedFingerprint(plan, signed, staged, verifiedAt, intake) {
-  // Bind the original operator choice and allowed start interval alongside
-  // the line rules. A repeated permission read must not change this proof.
-  const intakeRef = sha256(canonicalJson([intake.creation, intake.confirmation, intake.permission.permissionRef]));
+  // The creation receipt includes the exact draft and issue references.
+  // Preserve the issue interval but exclude refresh times and native key order.
+  const intakeRef = digest(canonicalJson(intake.creation), intake.issuance.issuedAt, intake.issuance.expiresAt);
   return 'route_' + digest('assisted-staging/3', plan.routeRef, intakeRef, signed.signedRef, signed.signedAt,
     signed.noticeRef, signed.reportRef, verifiedAt, staged.version, staged.evidenceRef,
     staged.stagedAt, staged.restoredAt, staged.observedAt);
@@ -98,7 +101,7 @@ function verifiedIntent(envelope, context, activate) {
 function reviewPilotActivation(plan, record, context) {
   try {
     check(isPilotSchedule(plan) && plan.version === 'assisted_callback_test_v3'
-      && exact(context, ['operatorRef', 'reportRef', 'noticeRef', 'revision', 'verificationKey'])
+      && exact(context, ['operatorRef', 'reportRef', 'noticeRef', 'expectedIssue', 'revision', 'verificationKey'])
       && [context.operatorRef, context.reportRef, context.noticeRef].every(reference)
       && new Set([context.operatorRef, context.reportRef, context.noticeRef]).size === 3
       && typeof context.revision === 'string' && /^[a-f0-9]{40}$/.test(context.revision)
@@ -108,7 +111,7 @@ function reviewPilotActivation(plan, record, context) {
     const { reportRef, noticeRef } = context;
     const deploymentId = pilotDeploymentId(plan);
     const { signedRef, signedAt } = signed;
-    check(verifyPilotIntake(plan, intake, signed, verified, commit.startedAt)
+    check(verifyPilotIntake(plan, intake, signed, verified, commit.startedAt, context.expectedIssue)
       && intake.confirmation.operatorRef === context.operatorRef
       && signed.reportRef === reportRef && signed.noticeRef === noticeRef);
     check(exact(staged, ['source', 'status', 'deploymentId', 'routeRef', 'version', 'evidenceRef',
@@ -133,10 +136,10 @@ function reviewPilotActivation(plan, record, context) {
       && second.route_readback_fingerprint === activeFingerprint(route, line));
     const activationRef = second.event_id.slice('activation_'.length);
     const { startedAt, rowId } = commit;
-    // A signer can lose permission between inactive review and activation.
-    // Read again after approval, within the same bound as the carrier check.
+    // Refresh both issuance and permission after approval. The intake check
+    // already applies the same age limit as the carrier check.
     check(time(startedAt) && startedAt >= activation.recordedAt && startedAt - observedAt <= maxEvidenceAgeMs
-      && approval.recordedAt < intake.permission.observedAt && startedAt - intake.permission.observedAt <= maxEvidenceAgeMs
+      && approval.recordedAt < intake.issuance.observedAt && approval.recordedAt < intake.permission.observedAt
       && typeof rowId === 'string' && /^[1-9][0-9]{0,20}$/.test(rowId)
       && same(commit, { source: 'independent_readback', status: 'active', deploymentId, rowId,
         version: staged.version + 2, approvalRef: first.event_id, activationRef, routeRef, readbackRef, startedAt }));
@@ -147,8 +150,8 @@ function reviewPilotActivation(plan, record, context) {
       deploymentId, rowId, activationRef, startedAt }));
     const binding = Object.freeze({ version, source: 'synthetic', scope, journeyRef, dealRef, mainRef,
       deploymentId, routeRef, activationRef, coverageMode, startedAt });
-    const result = Object.freeze({ binding, rowId, version: commit.version, reportRef, noticeRef,
-      signedRef, approvalRef: first.event_id, approvedAt: approval.recordedAt, signedAt,
+    const result = Object.freeze({ binding, rowId, version: commit.version, evidenceRevision: second.evidence_revision,
+      reportRef, noticeRef, signedRef, approvalRef: first.event_id, approvedAt: approval.recordedAt, signedAt,
       verifiedAt: verified.verifiedAt, stagedAt: staged.stagedAt, restoredAt: staged.restoredAt,
       evidenceRef: staged.evidenceRef, readbackRef, liveAuthority: false });
     reviews.set(result, { plan, reserved: verifyRehearsal(plan, record) });

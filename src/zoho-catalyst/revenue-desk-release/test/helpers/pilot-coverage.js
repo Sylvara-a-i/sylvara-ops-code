@@ -3,6 +3,7 @@
 const { coveragePlan } = require('./launch-coverage');
 const { reviewPilotSchedule } = require('../../lib/pilot-plan');
 const { decidePilotCoverage } = require('../../lib/pilot-coverage');
+const { pilotCallbackDue } = require('../../lib/pilot-callback-clock');
 
 const ref = n => n.toString(16).padStart(64, '0');
 const hour = 3600000;
@@ -79,6 +80,24 @@ function lineChecks(plan) {
       stopVerified: true, voicemailPrecedence: 'verified' } };
 }
 
+function stagedOffice(plan, setup) {
+  const { routeRef, followUp: { ownerId, backupOwnerId, inboxRef } } = plan;
+  const probe = setup.probes.find(p => p.path.length === 2);
+  const identity = { routeRef, signedRef: setup.signedRef, callRef: probe.callRef };
+  const assignment = { ...identity, requestRef: ref(6001), assignmentRef: ref(6002) };
+  const firstSavedAt = probe.observedAt + 1000, saveVerifiedAt = firstSavedAt + 100;
+  const staffedThrough = firstSavedAt + 7 * 24 * hour;
+  const queue = (observerId, evidenceRef) => ({ source: 'independent_queue_readback', observerId,
+    ...assignment, evidenceRef, visibleAt: firstSavedAt, observedAt: saveVerifiedAt + 200 });
+  return { source: 'independent_assignment_readback', ...assignment, firstSavedAt, saveVerifiedAt, staffedThrough,
+    connection: { ...identity, source: 'independent_connection_readback', evidenceRef: ref(6006),
+      connectedAt: probe.observedAt + 100, endedAt: saveVerifiedAt + 1000, observedAt: saveVerifiedAt + 2000 },
+    dueAt: pilotCallbackDue(plan, firstSavedAt, staffedThrough),
+    owner: queue(ownerId, ref(6003)), backup: queue(backupOwnerId, ref(6004)),
+    inbox: inboxRef ? { source: 'independent_inbox_readback', ...assignment, inboxRef, receiptRef: ref(6005),
+      outcome: 'delivered', submittedAt: saveVerifiedAt + 300, at: saveVerifiedAt + 500 } : null };
+}
+
 function trial(mode, localHour, kind, key = ref(7), input = proposal(mode)) {
   const plan = reviewPilotSchedule(input);
   const { numberRef, routeRef, followUp } = plan;
@@ -108,7 +127,8 @@ function trial(mode, localHour, kind, key = ref(7), input = proposal(mode)) {
           terminal: 'voicemail', forwarding: 'none' }] : []),
       ] },
   };
+  evidence.office = stagedOffice(plan, evidence.setup);
   return { now, start, plan, call, evidence, decide: () => decidePilotCoverage(plan, evidence, now) };
 }
 
-module.exports = { proposal, trial, ref, answering, lineChecks, sample, start };
+module.exports = { proposal, trial, ref, answering, lineChecks, stagedOffice, sample, start };

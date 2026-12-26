@@ -1,12 +1,11 @@
 'use strict';
 
 const { isDeepStrictEqual: same } = require('node:util');
-const { createHash } = require('node:crypto');
+const { canonicalJson, hashBytes } = require('./release-manifest');
 const { validReviewOwner } = require('../../crm-billing-orchestrator/tools/billing-review-scope');
 const { isPilotActivation, independentEventRef } = require('./pilot-activation');
 const { checkedApproval } = require('./pilot-admission');
-const { pilotCallbackDue } = require('./pilot-callback-clock');
-const { inWindow } = require('./coverage-rules');
+const { pilotCallbackDue, missedShift } = require('./pilot-callback-clock');
 const { isOfficeSnapshot, isCurrentOfficeSnapshot, matchesPilotAssignment } = require('./office-follow-through');
 const { exact, reference, records } = require('./carrier-evidence');
 const { reviewPilotTraffic } = require('./pilot-results-review');
@@ -24,12 +23,12 @@ function check(ok) {
 // The scoped gateway lookup and the independently read office history
 // must name the same physical admission and its one terminal observation.
 // Include disconnected legs in settlement, never in the call allowance.
-async function matchTerminal(options, ledger, activation, history, row, known, positives) {
+async function matchTerminal(options, ledger, activation, history, row, known, positives, receipts) {
   const { scope, seal, find, findTerminal, receipt, immutable } = options;
   const { binding } = activation;
   const callKey = row.CALL_KEY;
   const callRef = callKey.slice(5);
-  check(independentEventRef(activation, callRef) && history.returnCheck.callRef !== callRef);
+  check(independentEventRef(activation, callRef));
   const admissionRef = seal('admission', binding.deploymentId, callRef);
   const owner = await find(admissionRef);
   const { admissionDigest, admissionSeal, connectedAt, conversationRef, recordedAt } = JSON.parse(row.EVENT_DATA_JSON);
@@ -47,10 +46,13 @@ async function matchTerminal(options, ledger, activation, history, row, known, p
     && admission.noticeRef === activation.noticeRef && reference(admission.permissionRef)
     && assistedAdmissionDigest(binding, admission) === admissionDigest
     && time(endedAt) && endedAt >= (connectedAt ?? committedAt) && endedAt <= at && at <= history.settledAt);
-  // A dropped leg still owns its reservation. Its identifiers and grants
-  // cannot prove a new call reached the office after restoration.
-  check(![admissionRef, admissionDigest, admissionSeal, admission.sessionRef, admission.legRef,
-    admission.consentRef, admission.permissionRef, admission.observedRef].includes(history.returnCheck.callRef));
+  // A dropped leg still owns its reservation. Its identifiers cannot
+  // establish a new call, independent handoff or attended meeting.
+  for (const ref of [callRef, admissionRef, admissionDigest, admissionSeal, admission.sessionRef, admission.legRef,
+    admission.consentRef, admission.permissionRef, admission.observedRef]) receipts.add(ref);
+  for (const prior of [owner, row, terminal]) {
+    receipts.add(prior.EVENT_KEY).add(prior.CORRELATION_ID).add(prior.PAYLOAD_FINGERPRINT);
+  }
   const first = assistedReservation({ admission, admissionDigest }, iso(committedAt), pickupBefore);
   immutable(owner, receipt(identity, 'admission', admissionRef, first, first.committedAt));
   const key = options.keyFor('terminal', admissionRef);
@@ -95,7 +97,8 @@ async function matchedLedger(options, ledger, activation, closure, clock) {
     check(manualStop?.at === history.stoppedAt && manualStop.reason === history.stopReason);
   }
   check(deployment.row.ROWID === activation.rowId && deployment.stoppedAt === iso(history.stoppedAt)
-    && history.signedRef === activation.signedRef && history.activationRef === activation.binding.activationRef
+    && history.evidenceRevision === activation.evidenceRevision && history.signedRef === activation.signedRef
+    && history.activationRef === activation.binding.activationRef
     && history.activeSince === activation.binding.startedAt);
   const seen = await ledger.read(deployment, undefined, history.stoppedAt);
   clock();
@@ -110,24 +113,14 @@ async function matchedLedger(options, ledger, activation, closure, clock) {
   check(positives.size === seen.connected);
   // Keep the read fan-out bounded even in an overrun.
   const stamps = [];
+  const receipts = new Set([options.scope]);
   for (let i = 0; i < seen.rows.length; i += 4) {
     stamps.push(...await Promise.all(seen.rows.slice(i, i + 4).map(row =>
-      matchTerminal(options, ledger, activation, history, row, seen.rows, positives))));
+      matchTerminal(options, ledger, activation, history, row, seen.rows, positives, receipts))));
     clock();
   }
-  check(!positives.size);
-  return { seen, stamps };
-}
-
-// A staffed review deadline can extend into the next shift. A daytime
-// request still needs to reach the office before this shift ends.
-function missedShift(schedule, start, receivedAt) {
-  if (!inWindow(schedule, start)) return false;
-  if (receivedAt - start >= 7 * 86400000) return true;
-  for (let at = start - start % 60000 + 60000; at <= receivedAt; at += 60000) {
-    if (!inWindow(schedule, at)) return true;
-  }
-  return false;
+  check(!positives.size && !receipts.has(history.returnCheck.callRef));
+  return { seen, stamps, receipts };
 }
 
 // An office projection can be internally consistent and still disagree
@@ -241,15 +234,55 @@ function reviewPilotQueue(office, { plan, activation, readAssignments, now, time
       scope: plan.scope, signedRef, activationRef, permissionRef, handoffs,
       periodId: office.periodId, officeVersion: office.version }));
     const { totals, attention } = reviewHandoffs(plan, office, activation, handoffs, observedAt, new Set([permissionRef]));
-    check(await isCurrentOfficeSnapshot(office) && same(record, (await read(readAssignments)).value));
+    // The office can correct a contact while the assignment reader is in flight.
+    check(same(record, (await read(readAssignments)).value) && await isCurrentOfficeSnapshot(office));
     return { handoffs: totals, attention };
   });
 }
 
+// Keep the private attendance reference off the office report, including
+// its serialized and copied forms. A reference alone grants no authority.
+const reviewedReports = new WeakMap();
+function pilotCloseoutReference(report) {
+  return reviewedReports.get(report) ?? null;
+}
+
 /** A read-only Development Results Review. The independent closure and
  * audience checks also cover a late settlement or withdrawn grant. */
-function reviewPilotCloseout(office, readers) {
-  return readCloseout(office, readers, null);
+async function reviewPilotCloseout(office, readers) {
+  const checked = await readCloseout(office, readers, null);
+  if (!checked) return null;
+  const { closeoutRef, ...report } = checked;
+  reviewedReports.set(report, closeoutRef);
+  return Object.freeze(report);
+}
+
+// Commit the individual receipts even when swapping two outcomes would
+// leave all report totals unchanged. Reader refresh times are transient.
+function reviewReference(office, plan, reportRef, closure, stamps, report) {
+  const { history, handoffs, manualStop } = closure;
+  const { asOf, ...totals } = report.totals;
+  return hashBytes(canonicalJson({
+    schema: 'pilot-closeout/2', journeyRef: plan.journeyRef, dealRef: plan.dealRef, reportRef,
+    periodId: office.periodId, officeVersion: office.version, stoppedAt: history.stoppedAt, manualStop,
+    settledAt: history.settledAt, returnCheck: history.returnCheck, capacity: history.capacity,
+    terminals: [...stamps].sort((a, b) => a.callKey.localeCompare(b.callKey)),
+    assignments: [...handoffs].sort((a, b) => a.assignmentRef.localeCompare(b.assignmentRef)),
+    report: { ...report, totals },
+  }));
+}
+
+// A later permission read can verify the same historical fact. A later
+// correction or delivery changes what could have been seen at attendance.
+function lastEvidenceAt(office, { history, handoffs, manualStop }) {
+  let last = Math.max(history.settledAt, history.returnCheck.observedAt, manualStop?.at ?? 0);
+  for (const row of handoffs) {
+    last = Math.max(last, row.firstSavedAt, row.visibleAt ?? 0, row.inbox?.at ?? 0);
+  }
+  for (const row of [...office.calls, ...office.requests]) {
+    for (const event of row.history) last = Math.max(last, event.at);
+  }
+  return last;
 }
 
 /** Private comparison only. A prepared report is not evidence of attendance.
@@ -279,10 +312,11 @@ function readCloseout(office, { plan, activation, options, readClosure, readAudi
       check(owner.clientId === plan.scope.companyId && owner.locationKey === plan.scope.locationId
         && readMeeting !== readClosure && readMeeting !== readAudience);
       const { value, observedAt } = await read(readMeeting);
-      const { evidenceKey, reviewedAtMs } = value;
+      const { evidenceKey, reviewedAtMs, closeoutRef } = value;
       check(time(reviewedAtMs) && reviewedAtMs <= observedAt && independentEventRef(activation, evidenceKey)
+        && reference(closeoutRef) && closeoutRef !== evidenceKey
         && same(value, { source: 'independent_readback', access: 'approved', owner, status: 'attended',
-          evidenceKey, reviewedAtMs, journeyRef: plan.journeyRef, dealRef: plan.dealRef, signedRef, reportRef,
+          evidenceKey, reviewedAtMs, closeoutRef, journeyRef: plan.journeyRef, dealRef: plan.dealRef, signedRef, reportRef,
           activationRef: binding.activationRef, periodId: office.periodId, officeVersion: office.version }));
       meeting = value;
     }
@@ -294,33 +328,30 @@ function readCloseout(office, { plan, activation, options, readClosure, readAudi
     limit(history.validUntil);
     const before = await matchedLedger(options, ledger, activation, closure, clock);
     const result = await reviewPilotTraffic(office, plan, history, clock);
-    const evidence = new Set([history.returnCheck.callRef, approved.permissionRef, ...closure.admissionRefs]);
+    const evidence = new Set([history.returnCheck.callRef, approved.permissionRef, office.version, office.periodId,
+      ...before.receipts]);
     for (const item of history.connections) {
-      for (const key of ['callRef', 'admissionDigest', 'conversationRef', 'sourceEvidenceId']) evidence.add(item[key]);
+      evidence.add(item.conversationRef).add(item.sourceEvidenceId);
     }
     const { totals, attention } = reviewHandoffs(plan, office, activation, closure.handoffs, history.observedAt, evidence);
     if (conversion) check(!evidence.has(meeting.evidenceKey) && same(meeting, (await read(conversion.readMeeting)).value));
     check(same(closure, (await read(readClosure)).value)
       && same(before, await matchedLedger(options, ledger, activation, closure, clock))
-      && await isCurrentOfficeSnapshot(office) && same(approved, await audience()));
+      && same(approved, await audience()) && await isCurrentOfficeSnapshot(office));
+    const report = { ...result, handoffs: totals,
+      recommendation: attention.length ? 'gather_more_evidence' : result.recommendation };
+    const closeoutRef = reviewReference(office, plan, reportRef, closure, before.stamps, report);
     if (conversion) {
       const { clientId, locationKey, crmAccountId, crmDealId, billingOrganizationId } = conversion.owner;
       const { evidenceKey, reviewedAtMs } = meeting;
-      const verifiedAtMs = Math.max(history.settledAt, history.returnCheck.observedAt);
-      check(verifiedAtMs <= reviewedAtMs);
-      // Use durable facts only. Refreshing a permission or reading the same
-      // closed test again cannot give it a different commercial identity.
-      const closeoutRef = createHash('sha256').update(JSON.stringify(['pilot-closeout/1', plan.journeyRef,
-        plan.dealRef, signedRef, binding.activationRef, reportRef, office.periodId, office.version,
-        history.stoppedAt, history.settledAt, history.restoredAt, history.returnCheck.callRef,
-        history.returnCheck.observedAt, history.returnCheck.outcome])).digest('hex');
+      const verifiedAtMs = lastEvidenceAt(office, closure);
+      check(meeting.closeoutRef === closeoutRef && verifiedAtMs <= reviewedAtMs);
       return { reviewedTest: Object.freeze({ source: 'independent_readback', clientId, locationKey, crmAccountId,
         crmDealId, billingOrganizationId, testRef: plan.journeyRef, closeoutRef, evidenceKey,
         completedAtMs: history.stoppedAt, verifiedAtMs, reviewedAtMs }) };
     }
-    return { ...result, handoffs: totals,
-      recommendation: attention.length ? 'gather_more_evidence' : result.recommendation };
+    return { ...report, closeoutRef };
   });
 }
 
-module.exports = { reviewPilotCloseout, reviewPilotConversion, reviewPilotQueue };
+module.exports = { reviewPilotCloseout, pilotCloseoutReference, reviewPilotConversion, reviewPilotQueue };

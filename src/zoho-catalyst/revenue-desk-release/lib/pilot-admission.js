@@ -19,11 +19,12 @@ function check(ok) {
   if (!ok) throw new Error('Assisted admission requires reconciliation.');
 }
 
-function matchedState(snapshot, activation, since, now) {
+function matchedState(snapshot, activation, since, now, expectedConnections) {
   const { binding } = activation;
   const { startedAt, deploymentId, coverageMode } = binding;
   check(exact(snapshot, ['source', 'access', 'version', 'permissionRef', 'reportRef', 'noticeRef',
-    'signedRef', 'readbackRef', 'deployment', 'stop', 'observedAt', 'validUntil'])
+    'signedRef', 'readbackRef', 'deployment', 'stop', 'observedAt', 'validUntil',
+    ...(expectedConnections ? ['pickup'] : [])])
     && snapshot.source === 'independent_readback' && snapshot.access === 'active'
     && snapshot.reportRef === activation.reportRef && snapshot.noticeRef === activation.noticeRef
     && snapshot.signedRef === activation.signedRef && snapshot.readbackRef === activation.readbackRef
@@ -40,6 +41,18 @@ function matchedState(snapshot, activation, since, now) {
   check(same(snapshot.deployment, { deploymentId, row: { ROWID: activation.rowId }, activation: binding,
     coverageMode, actualStartAt: iso(startedAt), expiresAt: iso(startedAt + week), callLimit: 25,
     countedCallKeys, stoppedAt: null }));
+  if (expectedConnections) {
+    // The settled count can lag pickup. Require the host's independent
+    // current membership and unresolved attempts in the very same snapshot
+    // as Stop and permission. Do not pass expected members to the reader.
+    const { pickup } = snapshot;
+    const keys = records(pickup.connectedCallKeys, 24, 0);
+    check(stop.observedAt === snapshot.observedAt
+      && same(pickup, { source: 'independent_pickup_readback', complete: true, scope: binding.scope,
+        deploymentId, activationRef: binding.activationRef, observedAt: snapshot.observedAt,
+        unresolved: 0, connectedCallKeys: keys })
+      && same([...keys].sort(), expectedConnections.map(c => 'call_' + c.callRef).sort()));
+  }
   return snapshot;
 }
 
@@ -93,6 +106,13 @@ function checkedConsent(row, activation, offer, now) {
     && row.observedAt <= now && now < row.validUntil);
 }
 
+// An independent reread after the reservation can shorten the pickup
+// window. A later worker must not reconstruct it from the older receipt.
+function pickupWindow(seal, entry, owner, before) {
+  return Object.freeze({ before, ref: seal('pickup_window', entry.admissionDigest,
+    entry.callKey, owner.ROWID, owner.PAYLOAD_FINGERPRINT, before) });
+}
+
 /**
  * Development only. The trusted adapter must serialize the admission with
  * Stop, exclusive consent, route version, the original expiry and connected
@@ -107,8 +127,17 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
     && new Set([readState, readOffer, readConsent, claim]).size === 4);
   const { binding } = activation;
   const scope = assistedPilotScope(binding);
-  const ledger = createAssistedPilotConnections(options, binding);
-  const { now, seal, find, receipt, immutable } = options;
+  const { now, seal, find, keyFor, receipt, immutable } = options;
+  // Only the admission reader treats a missing connection this way. The
+  // ledger looks up each reservation omitted from the marker page by its
+  // exact key. A spent attempt with no result could be the final pickup.
+  // Preserve ordinary in-flight reservations and let the original worker
+  // independently settle a known pickup or disconnect.
+  const ledger = createAssistedPilotConnections({ ...options, async find(key) {
+    const row = await find(key);
+    if (row === null) check(await find(keyFor('settlement_attempt', key)) === null);
+    return row;
+  } }, binding);
 
   return async function admit(callRef) {
     const controller = new AbortController();
@@ -125,9 +154,10 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
         check(independentEventRef(activation, callRef));
         clock();
         const lookup = Object.freeze({ binding, callRef });
-        const current = async () => {
+        const current = async expectedConnections => {
           const since = clock();
-          const state = matchedState(await readState(binding, signal), activation, since, clock());
+          const snapshot = await readState(binding, signal, expectedConnections ? 'pickup' : 'admission');
+          const state = matchedState(snapshot, activation, since, clock(), expectedConnections);
           deadline = Math.min(deadline, state.validUntil);
           return structuredClone(state);
         };
@@ -175,7 +205,7 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
             check(![key, item.sessionRef, item.legRef, item.consentRef].some(value => identifiers.has(value)));
           }
         }
-        const active = await current();
+        const active = await current(offer.limit.connections);
         check(sameAccess(before, active)
           && active.observedAt >= Math.max(before.observedAt, offer.limit.observedAt, consent.observedAt));
         const at = clock();
@@ -200,15 +230,12 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
 
         // A winning reservation is not permission to answer. Staff may
         // have picked up or another call may have reached the limit.
-        const latest = await ledger.read(active.deployment);
-        check(same(latest.reservations.get(admissionRef), data));
         const since = clock();
         const pickup = structuredClone(await readOffer(lookup, signal));
         check(decidePilotCoverage(plan, pickup, clock()).disposition === 'admission_required'
           && pickup.call.observedAt >= since && same(pickup.call, { ...offer.call,
             observedAt: pickup.call.observedAt, validUntil: pickup.call.validUntil }));
         checkedApproval(pickup, activation);
-        checkedCount(latest, pickup.limit);
         deadline = Math.min(deadline, pickup.call.validUntil, pickup.route.validUntil, pickup.setup.validUntil,
           pickup.followUp.validUntil, pickup.limit.validUntil);
         const consentSince = clock();
@@ -217,10 +244,16 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
         check(refreshed.observedAt >= consentSince && same(refreshed, { ...consent, observedAt: refreshed.observedAt,
           validUntil: refreshed.validUntil }));
         deadline = Math.min(deadline, refreshed.validUntil);
-        const final = await current();
+        // A different call can spend a pickup attempt while the offer or
+        // consent is refreshed. Reconcile the ledger after both reads.
+        const latest = await ledger.read(active.deployment);
+        check(same(latest.reservations.get(admissionRef), data));
+        checkedCount(latest, pickup.limit);
+        const final = await current(pickup.limit.connections);
         check(sameAccess(active, final)
           && decidePilotCoverage(plan, pickup, clock()).disposition === 'admission_required');
-        return result('admitted', decision.reason, entry, deadline);
+        const released = Object.freeze({ ...entry, pickup: pickupWindow(seal, entry, winner, deadline) });
+        return result('admitted', decision.reason, released, deadline);
       }, timeoutMs);
     } catch {
       return attempted ? result('reconcile', 'admission_unconfirmed') : result('hold', 'evidence_unavailable');
@@ -228,4 +261,4 @@ function createPilotAdmission({ plan, activation, options, readState, readOffer,
   };
 }
 
-module.exports = { createPilotAdmission, checkedApproval };
+module.exports = { createPilotAdmission, checkedApproval, pickupWindow };
