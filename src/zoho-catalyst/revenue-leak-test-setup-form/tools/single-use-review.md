@@ -49,6 +49,8 @@ review. The signed decision and the journal's final binding remain mandatory.
 
 ## One acceptance sequence after separate approval
 
+On every owner read, search the [Forms Records API](https://www.zoho.com/forms/help/restapi/v1/records/) by prefill with `status` set to `submitted`. Require exactly one entry and the same status in `data.info.status`. This check leaves independent signature verification in place. In a synthetic check, return `partially_saved` or omit the response status while leaving the entry unchanged. Both cases must hold the existing claim for reconciliation. Never resubmit to resolve an uncertain read.
+
 For the single-use review, compare the same selected fields as the
 independent reader. A single CRM read can include an unrequested top-level
 `Owner` on a Contact or Account. Exclude only that extra field. Require
