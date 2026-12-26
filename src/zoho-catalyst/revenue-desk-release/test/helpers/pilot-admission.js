@@ -9,6 +9,7 @@ const { canonicalJson } = require(
 const { assistedPilotScope, createAssistedPilotConnections } =
   require('../../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/pilot-connections');
 const { createPilotAdmission } = require('../../lib/pilot-admission');
+const { createPilotSettlement } = require('../../lib/pilot-settlement');
 const { trial, proposal, ref } = require('./pilot-coverage');
 const { rehearsal } = require('./pilot-activation');
 
@@ -72,14 +73,28 @@ function journey(input = proposal()) {
     calls.set(callRef, sample);
     return sample;
   }
-  const readState = async () => structuredClone({ ...state, observedAt: now(), validUntil: now() + 5000,
+  const snapshot = () => structuredClone({ ...state, observedAt: now(), validUntil: now() + 5000,
     stop: { source: 'independent_stop_readback', complete: true, scope: { ...binding.scope },
       deploymentId, activationRef, observedAt: now(), at: held.at, reason: held.at === null ? null : 'client_requested_stop' } });
+  function pickupSnapshot() {
+    const current = snapshot();
+    const markers = new Set(rows('connection').map(row => row.EVENT_KEY));
+    const unresolved = rows('settlement_attempt').filter(row => {
+      const key = seal('connection', row.CALL_KEY);
+      return row.EVENT_KEY === seal('settlement_attempt', key) && !markers.has(key);
+    }).length;
+    current.pickup = { source: 'independent_pickup_readback', complete: true, scope: { ...binding.scope },
+      deploymentId, activationRef, observedAt: current.observedAt, unresolved,
+      connectedCallKeys: connections().map(row => 'call_' + row.callRef) };
+    return current;
+  }
+  const readState = async (_, signal, phase) => phase === 'pickup' ? pickupSnapshot() : snapshot();
   async function claim({ expected, entry, deadline, expectedConnections, expectedConsent, expectedOffer, row }, signal) {
-    const snapshot = await readState();
     // One synchronous check and insert into the same memory partition.
     // The deployed implementation needs a real conditional transaction.
+    const snapshot = pickupSnapshot();
     assert.deepEqual(expected, snapshot);
+    assert.equal(snapshot.pickup.unresolved, 0);
     const sample = calls.get(entry.callKey.slice(5));
     assert.deepEqual(expectedConsent, sample.consent);
     assert.deepEqual(expectedOffer, sample.offer);
@@ -100,6 +115,52 @@ function journey(input = proposal()) {
     readOffer: async ({ callRef }) => calls.get(callRef).offer,
     readConsent: async ({ callRef }) => calls.get(callRef).consent };
   const host = (changes = {}) => createPilotAdmission({ ...readers, ...changes });
+  // Independent fictional observations. The production operation chooses
+  // the receipt key, compares the original owner and controls all attempts.
+  function witness(entry, connectedAt) {
+    const callRef = entry.callKey.slice(5);
+    const { admission: { admissionRef, sessionRef, legRef }, admissionDigest } = entry;
+    const owner = rows('admission').find(row => row.EVENT_KEY === admissionRef);
+    const admissionSeal = seal('committed', owner.ROWID, owner.PAYLOAD_FINGERPRINT);
+    const sample = calls.get(callRef);
+    sample.connection = { source: 'independent_readback', scope, status: 'connected',
+      admissionRef, admissionDigest, admissionSeal, sessionRef, legRef, connectedAt,
+      conversationRef: connectedAt === null ? null : seal('live', sessionRef) };
+    return sample.connection;
+  }
+  function end(entry, endedAt, callId = null, sourceEvidenceId = null) {
+    const sample = calls.get(entry.callKey.slice(5));
+    sample.terminal = { ...sample.connection, endedAt, callId, sourceEvidenceId,
+      status: sample.connection.connectedAt === null ? 'disconnected' : 'completed' };
+    return sample.terminal;
+  }
+  const observation = (field, { callRef }) => structuredClone({ ...calls.get(callRef)[field],
+    observedAt: now(), validUntil: now() + 5000 });
+  // Simulate the receiver's single conditional transaction synchronously
+  // against the original store. Never infer a successful write from input.
+  function commit({ row, winner, expected, owner, facts, connection, deadline, countKey }, signal) {
+    const current = snapshot();
+    const lookup = { callRef: row.CALL_KEY.slice(5) };
+    const field = connection || facts.status === 'disconnected' ? 'terminal' : 'connection';
+    const check = value => assert.deepEqual(store.rows.get(table).find(r => r.EVENT_KEY === value.EVENT_KEY), value);
+    assert.ok(!signal.aborted && now() < deadline);
+    assert.deepEqual(expected, current);
+    assert.deepEqual(facts, observation(field, lookup));
+    check(owner);
+    check(winner);
+    if (connection) check(connection);
+    assert.equal(row.RECEIPT_KIND, connection ? 'assisted_v3_terminal' : 'assisted_v3_connection');
+    assert.equal(countKey, connection && facts.connectedAt !== null ? row.CALL_KEY : null);
+    assert.ok(!deployment.countedCallKeys.includes(row.CALL_KEY));
+    assert.ok(!store.rows.get(table).some(r => r.EVENT_KEY === row.EVENT_KEY));
+    const write = store.insertUnique(table, 'EVENT_KEY', row, ['PAYLOAD_FINGERPRINT']);
+    if (countKey && rows('terminal').some(r => r.EVENT_KEY === row.EVENT_KEY)) deployment.countedCallKeys.push(countKey);
+    return write;
+  }
+  const settlement = { plan, activation, options, readState, commit,
+    readConnection: async lookup => observation('connection', lookup),
+    readTerminal: async lookup => observation('terminal', lookup) };
+  const settler = changes => createPilotSettlement({ ...settlement, ...changes });
   async function confirm(entry, connectedAt = now(), conversation = seal('live', entry.admission.sessionRef)) {
     const { admission, admissionDigest } = entry;
     const original = async () => {
@@ -117,7 +178,7 @@ function journey(input = proposal()) {
     });
   }
   return { plan, source, start, runtime, clock, host, open, held, state, deployment, readers,
-    arrival, rows, connections, confirm };
+    arrival, rows, connections, confirm, witness, end, settlement, settler };
 }
 
 module.exports = { journey };

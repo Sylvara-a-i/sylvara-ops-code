@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { proposal, trial, ref } = require('./helpers/pilot-coverage');
+const { proposal, trial, ref, stagedOffice } = require('./helpers/pilot-coverage');
 const { coveragePlan, coverageEvidence } = require('./helpers/launch-coverage');
 const { reviewCoverage, decideCoverage } = require('../lib/launch-coverage');
 const { reviewPilotSchedule, customTestWeek } = require('../lib/pilot-plan');
@@ -153,6 +153,8 @@ test('overnight custom hours require proof of the matching next-day close', () =
     record.evidence.setup.probes.forEach((probe, i) => {
       for (const time of ['receivedAt', 'observedAt', 'validUntil']) probe[time] += (i < 2 ? 1 : 10) * 3600000;
     });
+    assert.equal(record.decide().reason, ends === '07:00' ? 'office_unverified' : 'schedule_unverified');
+    record.evidence.office = stagedOffice(record.plan, record.evidence.setup);
     return record.decide();
   };
   assert.equal(f('07:00').reason, 'custom');
@@ -169,6 +171,7 @@ function customTrial(days, from, until, localHour, kind, probeHours) {
     const move = f.start - 72 * 3600000 + Math.round(probeHours[i] * 3600000) - probe.receivedAt;
     for (const time of ['receivedAt', 'observedAt', 'validUntil']) probe[time] += move;
   });
+  f.evidence.office = stagedOffice(f.plan, f.evidence.setup);
   return f;
 }
 

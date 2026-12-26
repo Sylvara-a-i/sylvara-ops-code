@@ -219,15 +219,29 @@ test('a one-off holiday window needs the actual dated rehearsal and independentl
     const f = trial('CustomHours', 19, 'busy', ref(7), input);
     const setup = f.evidence.setup;
     assert.equal(f.decide().reason, 'schedule_unverified');
-    setup.probes = setup.probes.map(trace => ({ trace, clock: {
-      routeRef: trace.routeRef, callRef: trace.callRef, source: 'independent_staging_clock',
-      appliedAt: trace.receivedAt - 1, effectiveAt: trace.receivedAt + 72 * hour,
-      resetAt: trace.observedAt + 1, verifiedAt: trace.observedAt + 2,
-    } }));
+    setup.probes = setup.probes.map(trace => {
+      const office = f.evidence.office;
+      const resetAt = 1 + (trace.callRef === office.callRef ? office.connection.endedAt : trace.observedAt);
+      return { trace, clock: {
+        routeRef: trace.routeRef, callRef: trace.callRef, source: 'independent_staging_clock',
+        appliedAt: trace.receivedAt - 1, effectiveAt: trace.receivedAt + 72 * hour,
+        resetAt, verifiedAt: resetAt + 1,
+      } };
+    });
     return f;
   }
   const f = holiday();
   assert.equal(f.decide().disposition, 'admission_required');
+  // A dated routing trace alone cannot establish that the office pickup
+  // occurred while the holiday rule was still being rehearsed.
+  for (const offset of [-1, 0, 1]) {
+    const other = holiday();
+    const { office, setup } = other.evidence;
+    const row = setup.probes.find(p => p.trace.callRef === office.callRef);
+    row.clock.resetAt = office.connection.connectedAt + offset;
+    if (offset > 0) assert.equal(other.decide().disposition, 'admission_required');
+    else assert.equal(other.decide().reason, 'office_unverified');
+  }
   // Even a valid clock readback cannot be attached to an incoming offer.
   f.evidence.call.clock = f.evidence.setup.probes[0].clock;
   assert.equal(f.decide().disposition, 'hold');

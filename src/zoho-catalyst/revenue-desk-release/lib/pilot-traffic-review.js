@@ -5,6 +5,7 @@ const { isOfficeSnapshot } = require('./office-follow-through');
 const { exact, records, reference } = require('./carrier-evidence');
 const { isPilotSchedule } = require('./pilot-plan');
 const { decidePilotCoverage } = require('./pilot-coverage');
+const { rehearsalOfficeRefs } = require('./pilot-follow-up');
 const { sameHandling } = require('./coverage-rules');
 const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require(
   '../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/contracts');
@@ -12,7 +13,7 @@ const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require(
 const week = 168 * 3600000;
 const instant = value => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15;
 const envelope = ['source', 'access', 'complete', 'scope', 'periodId', 'officeVersion', 'lineRef',
-  'scheduleRef', 'routeRef', 'signedRef', 'activationRef', 'activeSince', 'stoppedAt', 'stopReason',
+  'scheduleRef', 'routeRef', 'signedRef', 'activationRef', 'evidenceRevision', 'activeSince', 'stoppedAt', 'stopReason',
   'settledAt', 'originalRouteRef', 'restoredRouteRef', 'restoredAt', 'observedAt', 'validUntil',
   'returnCheck', 'baseline', 'capacity', 'connections', 'origins'];
 const connection = ['callId', 'sourceEvidenceId', 'callRef', 'admissionDigest', 'conversationRef',
@@ -31,6 +32,7 @@ function validate(office, plan, history, at) {
     && history.lineRef === office.lineRef && history.scheduleRef === office.scheduleRef
     && history.lineRef === plan.mainRef && history.scheduleRef === plan.routeRef
     && history.routeRef === plan.routeRef && reference(history.signedRef) && reference(history.activationRef)
+    && typeof history.evidenceRevision === 'string' && /^[a-f0-9]{40}$/.test(history.evidenceRevision)
     && history.signedRef !== history.activationRef && history.activeSince === office.startAt
     && history.stoppedAt === office.endAt && history.stoppedAt <= office.startAt + week
     && history.originalRouteRef === plan.answering.restoreRef && history.originalRouteRef === history.restoredRouteRef
@@ -41,16 +43,20 @@ function validate(office, plan, history, at) {
     && office.asOf <= history.observedAt && history.observedAt <= at
     && at < history.validUntil && at < office.validUntil
     && ['available', 'none', 'unknown'].includes(history.capacity));
-  // A successful staging rehearsal or an accepted switchback command is
-  // insufficient. Read the actual next call on the restored line separately.
+  // Line and activation identifiers can overlap between installations.
+  // Pin the independently read first call to this exact signed switchback.
   const next = history.returnCheck;
-  check(exact(next, ['source', 'lineRef', 'activationRef', 'sequence', 'callRef', 'receivedAt',
-    'recipientRef', 'outcome', 'observedAt']) && next.source === 'independent_readback'
+  check(exact(next, ['source', 'scope', 'lineRef', 'routeRef', 'signedRef', 'activationRef', 'evidenceRevision',
+    'restoredAt', 'sequence', 'callRef', 'receivedAt', 'recipientRef', 'outcome', 'observedAt'])
+    && next.source === 'independent_readback' && exact(next.scope, Object.keys(plan.scope))
+    && isDeepStrictEqual(next.scope, plan.scope) && next.routeRef === plan.routeRef
+    && next.signedRef === history.signedRef && next.evidenceRevision === history.evidenceRevision
     && next.lineRef === plan.mainRef && next.activationRef === history.activationRef
+    && next.restoredAt === history.restoredAt
     && next.sequence === 1 && reference(next.callRef) && next.recipientRef === history.originalRouteRef
     && ['answered', 'voicemail'].includes(next.outcome)
-    && instant(next.receivedAt) && instant(next.observedAt) && history.restoredAt <= next.receivedAt
-    && next.receivedAt < next.observedAt && next.observedAt <= history.observedAt);
+    && instant(next.receivedAt) && instant(next.observedAt)
+    && next.restoredAt < next.receivedAt && next.receivedAt < next.observedAt && next.observedAt <= history.observedAt);
 }
 
 // Recheck the exact offer as it existed at admission. Coverage mode, a
@@ -101,10 +107,10 @@ function checkCounters(times, offers, byReference) {
 
 // A resumed route may have a new observation time. Its original signed
 // setup, rehearsal and approval must still identify one decision.
-function originalDecision({ setup, route, followUp }) {
+function originalDecision({ setup, route, followUp, office }) {
   return { signedAt: setup.signedAt, verifiedAt: setup.verifiedAt, stagedAt: setup.stagedAt,
     restoredAt: setup.restoredAt, afterHoursCheckAt: setup.afterHoursCheckAt,
-    line: setup.line, probes: setup.probes, paths: followUp.paths,
+    line: setup.line, probes: setup.probes, paths: followUp.paths, office,
     approvedAt: route.approvedAt, verifiedConcurrency: route.verifiedConcurrency };
 }
 
@@ -116,8 +122,14 @@ function matchConnections(office, plan, history) {
     plan.answering.restoreRef, plan.answering.safeRef, plan.answering.urgentRef,
     plan.answering.staff?.targetRef, plan.answering.onCall?.targetRef,
     plan.followUp.humanRef, plan.followUp.voicemailRef, plan.followUp.inboxRef]);
-  check(!used.has(history.returnCheck.callRef));
-  used.add(history.returnCheck.callRef);
+  const returned = history.returnCheck.callRef;
+  check(!used.has(returned) && ![office.version, office.periodId, plan.scope.companyId, plan.scope.locationId,
+    plan.followUp.ownerId, plan.followUp.backupOwnerId].includes(returned));
+  for (const row of [...office.calls, ...office.requests]) {
+    check(![row.callId, row.requestId, row.issueRef, row.contactRef, row.jobRef, row.sourceRevision,
+      row.appointmentRef].includes(returned) && row.history.every(event => event.evidenceId !== returned));
+  }
+  used.add(returned);
   const byReference = new Map();
   const times = [], offers = [];
   for (const entry of records(history.connections, remaining.size, remaining.size)) {
@@ -139,6 +151,7 @@ function matchConnections(office, plan, history) {
     if (entry.offer !== null) offers.push(entry);
   }
   const original = offers.length && originalDecision(offers[0].offer);
+  if (original) for (const id of rehearsalOfficeRefs(original.office)) check(!used.has(id));
   for (const { offer } of offers) {
     check(isDeepStrictEqual(originalDecision(offer), original));
     for (const sample of offer.setup.probes) check(!used.has((sample.trace ?? sample).callRef));

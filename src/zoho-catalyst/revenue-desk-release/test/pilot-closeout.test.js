@@ -45,14 +45,52 @@ test('signed through restored: four conversations, one new request, no booking o
 test('even a zero-call week needs a new return call separate from setup probes and account references', async () => {
   const empty = await run().finish();
   const { history, f } = empty;
-  const { checks, line, signed } = f.source.record;
+  const { checks, line, signed, intake } = f.source.record;
   const original = history.returnCheck.callRef;
-  for (const value of [checks.setup.probes[0].callRef, line.readbackRef, signed.reportRef, signed.noticeRef]) {
+  for (const value of [checks.setup.probes[0].callRef, line.readbackRef, signed.reportRef, signed.noticeRef,
+    checks.office.assignmentRef, checks.office.requestRef, checks.office.backup.evidenceRef,
+    checks.office.owner.evidenceRef, checks.office.inbox.receiptRef,
+    intake.permission.operatorRef, intake.creation.signerRef, intake.creation.signatureRef,
+    intake.creation.entryRef, history.officeVersion, empty.readers.options.scope]) {
     history.returnCheck.callRef = value;
     assert.equal(await empty.review(), null);
   }
   history.returnCheck.callRef = original;
   assert.equal((await empty.review()).totals.connectedCalls, 0);
+});
+
+test('an overlapping line, activation and recipient cannot transfer a return call between signed routes', async () => {
+  const a = await run().finish();
+  const input = proposal('AlwaysOn');
+  input.scope.companyId = 'shop-B';
+  input.scope.locationId = 'location-B';
+  input.journeyRef = ref(910);
+  input.dealRef = ref(911);
+  input.setupRevision = ref(912);
+  const b = await run(input).finish();
+  b.history.returnCheck.callRef = ref(913);
+  b.history.returnCheck.outcome = 'voicemail';
+  assert.equal((await a.review()).returnOutcome, 'answered');
+  assert.equal((await b.review()).returnOutcome, 'voicemail');
+  assert.notEqual(a.history.routeRef, b.history.routeRef);
+  for (const key of ['lineRef', 'activationRef', 'recipientRef']) {
+    assert.equal(a.history.returnCheck[key], b.history.returnCheck[key]);
+  }
+  const own = a.history.returnCheck;
+  a.history.returnCheck = structuredClone(b.history.returnCheck);
+  assert.equal(await a.review(), null);
+  a.history.returnCheck = own;
+  a.history.evidenceRevision = own.evidenceRevision = 'd'.repeat(40);
+  assert.equal(await a.review(), null);
+});
+
+test('the return call must be distinct from the office record it is intended to follow', async () => {
+  const { history, office, review } = await drain();
+  const request = office.callbacks[0];
+  for (const value of [request.requestId, request.contactRef, request.sourceRevision]) {
+    history.returnCheck.callRef = value;
+    assert.equal(await review(), null);
+  }
 });
 
 test('the restored call cannot reuse audience permission or a connected or disconnected admission', async () => {
@@ -76,6 +114,13 @@ test('the restored call cannot reuse audience permission or a connected or disco
   }
   for (const row of flow.f.rows('terminal')) {
     await checkAlias(JSON.parse(row.EVENT_DATA_JSON).admissionSeal, 'reservation seal');
+  }
+  for (const kind of ['admission', 'connection', 'terminal']) {
+    for (const row of flow.f.rows(kind)) {
+      for (const key of ['EVENT_KEY', 'CORRELATION_ID', 'PAYLOAD_FINGERPRINT']) {
+        await checkAlias(row[key], kind + ' ' + key);
+      }
+    }
   }
   // The same authorized access may have covered both original calls.
   assert.equal(connected.entry.admission.permissionRef, dropped.entry.admission.permissionRef);
@@ -249,6 +294,14 @@ test('flag the original office task immediately during a staffed test and keep t
   row.visibleAt = null;
   desk.source.calls[0].details.dueAt++;
   assert.equal(await review(), null);
+  desk.source.calls[0].details.dueAt--;
+  assert.ok(await review());
+  let refreshed = 0;
+  assert.equal(await review(async () => {
+    if (++refreshed === 2) desk.adjust({ action: 'correct_contact', requestId, contactRef: ref(84) });
+    return fresh();
+  }), null);
+  assert.equal(refreshed, 2);
   assert.equal(f.deployment.stoppedAt, null);
   assert.equal(f.runtime.mailAccesses, 0);
 });

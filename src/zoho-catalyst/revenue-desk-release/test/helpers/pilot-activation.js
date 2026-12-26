@@ -8,23 +8,19 @@ const { pilotDeploymentId, stagedFingerprint, activeFingerprint, rehearsalRefere
 const { proposal, trial, ref } = require('./pilot-coverage');
 const { matchingIntake } = require('./pilot-intake');
 
-function rehearsal(input = proposal(), reviseChecks) {
+function rehearsal(input = proposal(), reviseChecks, reviseChoice) {
   const { plan, evidence, start } = trial(input.coverageMode, 19, 'direct', ref(7), input);
   if (reviseChecks) reviseChecks(evidence);
   const { setup, route } = evidence;
   const iso = at => new Date(at).toISOString();
-  const context = { revision: 'c'.repeat(40), operatorRef: ref(31), reportRef: ref(32), noticeRef: ref(33),
+  const { signed, verified, intake, expectedIssue } = matchingIntake(plan, setup, start, reviseChoice);
+  const context = { revision: 'c'.repeat(40), operatorRef: ref(31), reportRef: ref(32), noticeRef: ref(33), expectedIssue,
     verificationKey: randomBytes(32).toString('hex') };
   const { routeRef, version, scope, setupRevision, journeyRef, dealRef, mainRef, numberRef } = plan;
   const deploymentId = pilotDeploymentId(plan);
-  const signed = { version, scope: { ...scope }, journeyRef, dealRef, routeRef, reportRef: context.reportRef,
-    noticeRef: context.noticeRef, signedRef: setup.signedRef, signedAt: setup.signedAt };
-  const verified = { source: 'independent_signature_readback', status: 'verified',
-    verifiedAt: setup.verifiedAt, artifact: structuredClone(signed) };
   const staged = { source: 'independent_readback', status: 'inactive', deploymentId, routeRef,
     version: 2, evidenceRef: rehearsalReference(evidence), stagedAt: setup.stagedAt,
     restoredAt: setup.restoredAt, observedAt: route.approvedAt - 200 };
-  const intake = matchingIntake(plan, signed, verified, start);
   const fingerprint = stagedFingerprint(plan, signed, staged, verified.verifiedAt, intake);
   const common = { schema_version: 1, deployment_id: deploymentId, configuration_version_id: setupRevision,
     route_fingerprint: fingerprint, evidence_revision: context.revision, operator_id_hash: 'operator_' + context.operatorRef };
@@ -46,7 +42,8 @@ function rehearsal(input = proposal(), reviseChecks) {
     routeRef, readbackRef: line.readbackRef, startedAt: start };
   const origin = { source: 'independent_first_activation_readback', scope: { ...scope }, journeyRef,
     deploymentId, rowId: commit.rowId, activationRef: route.activationRef, startedAt: start };
-  const checks = { source: 'independent_readback', route: { verifiedConcurrency: route.verifiedConcurrency },
+  const checks = { source: 'independent_readback', office: structuredClone(evidence.office),
+    route: { verifiedConcurrency: route.verifiedConcurrency },
     setup: { version, routeRef, afterHoursCheckAt: setup.afterHoursCheckAt,
       line: structuredClone(setup.line), probes: structuredClone(setup.probes) },
     followUp: { ...structuredClone(evidence.followUp), observedAt: line.observedAt, validUntil: start + 5000 } };

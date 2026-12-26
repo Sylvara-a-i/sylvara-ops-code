@@ -50,11 +50,13 @@ async function fixture(rows = drain, mode = combined, change = () => {}, choice 
   const office = await f.snapshot();
   const history = { source: 'independent_readback', access: 'approved', complete: true, scope: { ...plan.scope },
     officeVersion: office.version, periodId: office.periodId, lineRef: office.lineRef, scheduleRef: office.scheduleRef,
-    routeRef: plan.routeRef, signedRef: ref(8), activationRef: ref(9), activeSince: start, stoppedAt: office.endAt,
+    routeRef: plan.routeRef, signedRef: ref(8), activationRef: ref(9), evidenceRevision: 'c'.repeat(40),
+    activeSince: start, stoppedAt: office.endAt,
     stopReason: rows.length >= 25 ? 'call_limit_reached' : 'seven_day_limit_reached',
     settledAt: now - 1000, originalRouteRef: choice.restoreRef, restoredRouteRef: choice.restoreRef, restoredAt: now - 5000,
-    returnCheck: { source: 'independent_readback', lineRef: plan.mainRef, activationRef: ref(9),
-      sequence: 1, callRef: ref(600), receivedAt: now - 4000, recipientRef: choice.restoreRef,
+    returnCheck: { source: 'independent_readback', scope: { ...plan.scope }, lineRef: plan.mainRef,
+      routeRef: plan.routeRef, signedRef: ref(8), activationRef: ref(9), evidenceRevision: 'c'.repeat(40),
+      restoredAt: now - 5000, sequence: 1, callRef: ref(600), receivedAt: now - 4000, recipientRef: choice.restoreRef,
       outcome: 'answered', observedAt: now - 2000 },
     baseline: null, capacity: 'unknown',
     observedAt: now, validUntil: now + 1000, connections,
@@ -310,6 +312,22 @@ test('one test cannot combine calls from contradictory signature, rehearsal or a
   }
 });
 
+test('a changed office rehearsal or a reused assignment cannot prove the first restored call', async () => {
+  const f = await fixture();
+  const [first, second] = f.history.connections;
+  const owner = second.offer.office.owner;
+  const original = owner.evidenceRef;
+  owner.evidenceRef = ref(6601);
+  await assert.rejects(f.review, hold);
+  owner.evidenceRef = original;
+  const { office } = first.offer;
+  for (const id of [office.assignmentRef, office.owner.evidenceRef, office.connection.evidenceRef,
+    office.inbox.receiptRef]) {
+    f.history.returnCheck.callRef = id;
+    await assert.rejects(f.review, hold);
+  }
+});
+
 test('a resumed route cannot move the original deadline or borrow a matching count', async () => {
   const f = await fixture();
   const row = f.history.connections.at(-1);
@@ -337,11 +355,19 @@ test('switchback needs the first subsequent call on the original line and its ac
   const next = h.returnCheck;
   for (const patch of [{ sequence: 2 }, { outcome: 'forwarded' }, { outcome: 'unknown' },
     { source: 'accepted_write' }, { recipientRef: f.plan.numberRef }, { activationRef: ref(11) },
-    { lineRef: ref(13) }, { observedAt: f.now + 1 }, { receivedAt: h.restoredAt - 1 },
+    { lineRef: ref(13) }, { observedAt: f.now + 1 }, { receivedAt: h.restoredAt - 1 }, { receivedAt: h.restoredAt },
+    { routeRef: ref(14) }, { signedRef: ref(15) }, { restoredAt: h.restoredAt - 1 },
+    { evidenceRevision: 'd'.repeat(40) }, { scope: { ...h.scope, companyId: 'shop-B' } },
+    { scope: { ...h.scope, locationId: 'location-B' } },
     { callRef: h.activationRef }, { callRef: h.signedRef }, { callRef: h.lineRef }, { callRef: h.routeRef },
     { callRef: h.originalRouteRef }, { callRef: f.plan.numberRef }, { callRef: f.plan.followUp.voicemailRef },
     { callRef: h.connections[0].callRef }, { callRef: h.connections[0].offer.setup.probes[0].callRef }]) {
     h.returnCheck = { ...next, ...patch };
+    await assert.rejects(f.review, hold);
+  }
+  for (const key of ['scope', 'routeRef', 'signedRef', 'restoredAt', 'evidenceRevision']) {
+    h.returnCheck = { ...next };
+    delete h.returnCheck[key];
     await assert.rejects(f.review, hold);
   }
   h.returnCheck = next;

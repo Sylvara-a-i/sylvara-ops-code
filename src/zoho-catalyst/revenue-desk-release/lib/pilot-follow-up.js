@@ -1,7 +1,8 @@
 'use strict';
 
 const { isPilotSchedule } = require('./pilot-plan');
-const { pilotCallbackDue } = require('./pilot-callback-clock');
+const { sameHandling } = require('./coverage-rules');
+const { pilotCallbackDue, missedShift } = require('./pilot-callback-clock');
 const { exact, records, reference } = require('./carrier-evidence');
 
 const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
@@ -37,6 +38,67 @@ function verifiedPilotFollowUp(plan, proof, nowMs) {
         && step.terminal === (kind === 'human' ? 'answered' : 'voicemail');
     });
   } catch { return false; }
+}
+
+// Only use this list after checking the shape of the rehearsal. None of
+// these references can stand in for an admitted call or a later switchback.
+function rehearsalOfficeRefs(proof) {
+  return [proof.requestRef, proof.assignmentRef, proof.connection.evidenceRef,
+    proof.owner.evidenceRef, proof.backup.evidenceRef, ...(proof.inbox ? [proof.inbox.receiptRef] : [])];
+}
+
+// Use one fictional request from a verified, in-scope staging call. A
+// destination name or a successful submission alone cannot prove delivery.
+// The two observers must see the same assignment through their own access.
+function verifiedOfficeRehearsal(plan, setup, proof, reserved) {
+  if (!exact(proof, ['source', 'routeRef', 'signedRef', 'callRef', 'requestRef', 'assignmentRef',
+    'connection', 'firstSavedAt', 'saveVerifiedAt', 'staffedThrough', 'dueAt', 'owner', 'backup', 'inbox'])
+    || proof.source !== 'independent_assignment_readback' || proof.routeRef !== plan.routeRef
+    || proof.signedRef !== setup.signedRef) return false;
+  // The route reference binds the company, location, line, journey and setup revision.
+  const { connection, firstSavedAt, saveVerifiedAt, staffedThrough, dueAt, owner, backup, inbox } = proof;
+  const sample = setup.probes.find(row => (row.trace ?? row).callRef === proof.callRef);
+  const call = sample?.trace ?? sample;
+  const identity = ['routeRef', 'signedRef', 'callRef'];
+  const assignment = [...identity, 'requestRef', 'assignmentRef'];
+  const matches = (row, fields) => fields.every(key => row[key] === proof[key]);
+  if (!call || call.path.length !== 2 || call.path[1] !== plan.numberRef
+    || !exact(connection, [...identity, 'source', 'evidenceRef', 'connectedAt', 'endedAt', 'observedAt'])
+    || connection.source !== 'independent_connection_readback' || !matches(connection, identity)) return false;
+  const { connectedAt, endedAt, observedAt } = connection;
+  // A staging clock only changes which coverage rule is being tested. The
+  // actual call, save, queue visibility and shift all use the physical clock.
+  const windowAt = sample.clock?.effectiveAt ?? call.receivedAt;
+  if (![connectedAt, endedAt, observedAt, firstSavedAt, saveVerifiedAt, dueAt].every(time)
+    || connectedAt < call.observedAt || connectedAt >= call.validUntil || endedAt <= connectedAt
+    || (sample.clock && connectedAt >= sample.clock.resetAt)
+    || !sameHandling(plan, windowAt, windowAt + (connectedAt - call.receivedAt))
+    || observedAt < endedAt || observedAt >= setup.restoredAt
+    || firstSavedAt < connectedAt || saveVerifiedAt < firstSavedAt || saveVerifiedAt > endedAt
+    || pilotCallbackDue(plan, firstSavedAt, staffedThrough) !== dueAt) return false;
+
+  function visible(read, person) {
+    if (!exact(read, [...assignment, 'source', 'observerId', 'evidenceRef', 'visibleAt', 'observedAt'])
+      || read.source !== 'independent_queue_readback' || read.observerId !== person
+      || !matches(read, assignment)
+      || !time(read.visibleAt) || !time(read.observedAt) || read.visibleAt < firstSavedAt
+      || read.visibleAt > dueAt || missedShift(plan.businessHours, call.receivedAt, read.visibleAt)
+      || read.observedAt < Math.max(saveVerifiedAt, read.visibleAt) || read.observedAt >= setup.restoredAt) return false;
+    return true;
+  }
+  const { ownerId, backupOwnerId, inboxRef } = plan.followUp;
+  if (!visible(owner, ownerId) || !visible(backup, backupOwnerId)) return false;
+  if (inboxRef) {
+    if (!exact(inbox, [...assignment, 'source', 'inboxRef', 'receiptRef', 'outcome', 'submittedAt', 'at'])
+      || inbox.source !== 'independent_inbox_readback' || !matches(inbox, assignment)
+      || inbox.inboxRef !== inboxRef || inbox.outcome !== 'delivered'
+      || !time(inbox.submittedAt) || !time(inbox.at) || inbox.submittedAt <= saveVerifiedAt
+      || inbox.at < inbox.submittedAt || inbox.at >= setup.restoredAt) return false;
+  } else if (inbox !== null) return false;
+  const ids = rehearsalOfficeRefs(proof);
+  if (new Set(ids).size !== ids.length || ids.some(id => !reference(id) || reserved.has(id))) return false;
+  for (const id of ids) reserved.add(id);
+  return true;
 }
 
 const event = ['callRef', 'eventRef'];
@@ -103,4 +165,4 @@ function pilotFollowUpDisposition(plan, proof, admission, call, nowMs) {
     && original.dueAt === saved.dueAt ? 'linked_request' : 'hold';
 }
 
-module.exports = { verifiedPilotFollowUp, pilotFollowUpDisposition };
+module.exports = { verifiedPilotFollowUp, verifiedOfficeRehearsal, rehearsalOfficeRefs, pilotFollowUpDisposition };
