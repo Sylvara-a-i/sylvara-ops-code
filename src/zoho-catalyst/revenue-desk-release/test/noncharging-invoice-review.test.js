@@ -160,6 +160,14 @@ function setCapture({ billing, books, processor }, key) {
   processor.charges[0].chargeKey = billing.payments[0].chargeKey = books.payments[0].chargeKey = key;
 }
 
+function changeOnRead(when, change) {
+  let reads = 0;
+  return () => {
+    if (++reads === when) change();
+    return end + 1000;
+  };
+}
+
 test('separate invoice matches cannot count a single processor capture for two companies', t => {
   const { options, packets } = pair(t);
   setCapture(packets[1].evidence, 'payment_capture');
@@ -225,11 +233,9 @@ test('the comparison pins both company targets and never combines results across
   next.db.exec('PRAGMA query_only = OFF; CREATE TABLE marker (id INTEGER)');
   assert.throws(() => createCompanyInvoiceReview(next), TypeError);
   next.db.exec('PRAGMA query_only = ON');
-  let reads = 0;
-  const drift = createCompanyInvoiceReview({ ...next, now() {
-    if (++reads === 3) next.db.exec('PRAGMA query_only = OFF; INSERT INTO marker VALUES (1); PRAGMA query_only = ON');
-    return end + 1000;
-  } });
+  const drift = createCompanyInvoiceReview({ ...next, now: changeOnRead(3, () => {
+    next.db.exec('PRAGMA query_only = OFF; INSERT INTO marker VALUES (1); PRAGMA query_only = ON');
+  }) });
   check(drift(fresh), 'ledger_changed');
 });
 
@@ -257,24 +263,33 @@ test('an expired group or a changed source cannot certify earlier observations',
   let reads = 0;
   const expires = createCompanyInvoiceReview({ ...options, now: () => end + (++reads === 6 ? 1401 : 1000) });
   check(expires(packets), 'independent_readback');
-  const changed = createCompanyInvoiceReview({ ...options, now() {
-    packets[0].evidence.books.complete = false;
-    return end + 1000;
-  } });
-  check(changed(packets), 'independent_readback');
+  for (const boundary of [1, 6]) {
+    let calls = 0;
+    const changed = createCompanyInvoiceReview({ ...options, now() {
+      // A later read cannot repair drift observed at the start of this review.
+      packets[0].evidence.books.complete = ++calls !== boundary;
+      return end + 1000;
+    } });
+    check(changed(packets), 'independent_readback');
+    packets[0].evidence.books.complete = true;
+  }
 });
 
-test('a commit from another ledger connection between comparisons invalidates the group', t => {
+test('a commit from another ledger connection invalidates individual and group comparisons', t => {
   const file = join(tmpdir(), 'company-review-' + randomUUID() + '.sqlite');
   const { options, packets } = pair(t, { file });
   const writer = new DatabaseSync(file);
   t.after(() => { writer.close(); unlinkSync(file); });
   writer.exec('CREATE TABLE marker (id INTEGER)');
-  let reads = 0;
-  const review = createCompanyInvoiceReview({ ...options, now() {
-    if (++reads === 3) writer.exec('INSERT INTO marker VALUES (1)');
-    return end + 1000;
-  } });
+  const commit = () => writer.exec('INSERT INTO marker VALUES (1)');
+  const { batch, evidence } = packets[0];
+  for (const boundary of [1, 2]) {
+    const single = createInvoicePostingReview({ ...options, ...options.companies[0],
+      now: changeOnRead(boundary, commit) });
+    check(single(batch, evidence), 'ledger_changed');
+    check(single(batch, evidence));
+  }
+  const review = createCompanyInvoiceReview({ ...options, now: changeOnRead(3, commit) });
   check(review(packets), 'ledger_changed');
   assert.equal(review(packets).companyCount, 2);
 });
@@ -392,6 +407,46 @@ function firstCycle(t, minutes = 0) {
   const review = createInvoicePostingReview({ ...options, initialRecipientKey: 'office_a' });
   return { batch, db, options, ledger, seed, observe, packet, review };
 }
+
+test('a changed first-invoice dispatch is held on the same review at either clock read', t => {
+  for (const boundary of [1, 2]) {
+    const { batch, db, options, seed, packet, review } = firstCycle(t);
+    seed();
+    db.exec('PRAGMA query_only = ON');
+    const dispatch = packet.initial.dispatches[0];
+    if (boundary === 1) dispatch.status = 'unknown';
+    const compare = createInvoicePostingReview({ ...options, initialRecipientKey: 'office_a',
+      now: changeOnRead(boundary, () => { dispatch.status = boundary === 1 ? 'sent' : 'unknown'; }) });
+    check(compare(batch, packet), 'independent_readback');
+    check(review(batch, packet), boundary === 1 ? null : 'initial_unresolved');
+  }
+});
+
+test('a changed batch or local ledger cannot certify an otherwise matching renewal', t => {
+  const { batch, db, options, seed, review } = setup(t, 0);
+  seed();
+  const packet = recurringInvoice(batch);
+  db.exec('CREATE TABLE marker (id INTEGER)');
+  for (const boundary of [1, 2]) {
+    const copy = structuredClone(batch);
+    const changed = createInvoicePostingReview({ ...options,
+      now: changeOnRead(boundary, () => { copy.observedAtMs++; }) });
+    check(changed(copy, packet), 'independent_readback');
+    const committed = createInvoicePostingReview({ ...options,
+      now: changeOnRead(boundary, () => db.exec('INSERT INTO marker VALUES (1)')) });
+    check(committed(batch, packet), 'ledger_changed');
+    check(review(batch, packet));
+  }
+  const started = createInvoicePostingReview({ ...options, now: changeOnRead(2, () => db.exec('BEGIN')) });
+  check(started(batch, packet), 'ledger_changed');
+  check(review(batch, packet), 'ledger_changed');
+  assert.equal(db.isTransaction, true);
+  db.exec('ROLLBACK');
+  const changedMode = createInvoicePostingReview({ ...options,
+    now: changeOnRead(2, () => db.exec('PRAGMA query_only = ON')) });
+  check(changedMode(batch, packet), 'ledger_changed');
+  check(review(batch, packet));
+});
 
 test('an initial plan charge is separate from usage even with an overage in the activation month', t => {
   for (const minutes of [0, 50.5, 51]) {
