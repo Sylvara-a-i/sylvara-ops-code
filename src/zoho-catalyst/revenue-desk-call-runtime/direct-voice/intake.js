@@ -140,9 +140,10 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       return true;
     }
 
-    async function onTerminal({ eventId, reason, usageSeconds, verified, backendTokens, signal }) {
+    async function onTerminal({ eventId, reason, usageSeconds, verified, backendTokens, backendCost, signal }) {
+      // Keep diagnostic terms out of the request identity and the office view.
       await record('terminal', callKey, { session, event: seal('terminal', session, eventId),
-        reason, supplierSeconds: usageSeconds, verified, backendTokens }, signal);
+        reason, supplierSeconds: usageSeconds, verified, backendTokens, ...(backendCost && { backendCost }) }, signal);
       return true;
     }
 
@@ -464,7 +465,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   // Poll only missing evidence on that exact call. Contradictions, Stop, read
   // errors and timeouts end the attempt. No writes or Mail calls in the loop.
   async function awaitClosure(signal) {
-    const { callKey } = await carrier.original();
+    const { callKey, parentSid } = await carrier.original();
     const [binding, dial] = await batch([['accept', callKey], ['dial', callKey]]);
     await owner(binding);
     const target = Object.freeze({ callKey, sessionKey: binding.session, admissionKey: dial.admission.admissionKey });
@@ -480,10 +481,15 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       if (answered) check(answered.sid === binding.child && answered.sequence === 1);
       if (!ended || !parent || !terminal || !final || !answered) {
         if (attempt + 1 < waits.length) continue;
-        // A positive Dial action may still be completing its bounded
-        // Hangup response. Only the original parent may remain outstanding.
-        if (parent || !ended || !terminal || !final || !answered || bridged?.session !== binding.session
-          || bridged.child !== binding.child || ended.sid !== binding.child || !(at < bridged.replyBy)) break;
+        if (!terminal || final?.session !== binding.session || !answered
+          || bridged?.session !== binding.session || bridged.child !== binding.child) break;
+        // A completed parent can outrun the signed child callback. Only
+        // a budgeted phone check may use the existing read-only tail for
+        // this one missing event. No new waiting period or inferred end.
+        if (parent && !ended && parent.sid === parentSid && visit.mode === 'qualification'
+          && visit.review.parentBudgetSeconds) continue;
+        // A still-open parent remains limited to the original Dial reply.
+        if (parent || ended?.sid !== binding.child || !(at < bridged.replyBy)) break;
         continue;
       }
       const rows = await bounded(() => readConfirmation(target, signal), timeoutMs);

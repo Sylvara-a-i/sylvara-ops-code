@@ -9,7 +9,7 @@ const { createHostClient } = require('./host-link');
 const { createWebhooks } = require('./webhooks');
 const { createOpenAISession, verifyIncoming } = require('./openai-session');
 const { createOpenAITransport } = require('./openai-transport');
-const { policyDigest, webhookKey } = require('./openai-protocol');
+const { backendPolicy, policyDigest, webhookKey } = require('./openai-protocol');
 const { watchSession } = require('./session-watch');
 
 const workers = new WeakMap();
@@ -27,6 +27,7 @@ function createLiveHost(options = {}, keys, dependencies) {
     && Number.isSafeInteger(expiresAt) && Number.isSafeInteger(maxCallSeconds)
     && maxCallSeconds > 0 && maxCallSeconds <= 900);
   exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions',
+    ...Object.keys(backendPolicy(options.policy)),
     ...(options.policy?.captureTranscript === true ? ['captureTranscript'] : []),
     ...(options.policy?.handsetCheck === true ? ['handsetCheck'] : [])]);
   const policy = Object.freeze({ ...options.policy });

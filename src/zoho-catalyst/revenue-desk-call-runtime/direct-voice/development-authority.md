@@ -237,13 +237,24 @@ check cannot establish the installed build, remaining Job time, voice
 service, actual route or permission to call. The display and normal request
 refresh never start this lookup.
 
-Keep enough time for the planned conversation, settlement and any receipt.
-The minimum link check only rules out an impossible Dial. Rehearse a
-short link and a scheduler read that crosses the cutoff. Expect an
-unconfirmed check, no new greeting if already too late and no admission
-when the affirmative choice is too late. Verify the alternative after a
-decline and confirm Stop separately. If an earlier write already occurred,
-preserve its claim and reconcile the original visit without redialing.
+For a phone qualification with an explicit parent budget, the worker
+reserves that whole call plus the bounded work after disconnect. The
+reservation binds one exclusive pickup deadline to the original Job and
+release. It uses the earlier of link expiry and the worker's remaining
+execution time. A poll in progress, the poll gap, the closing poll, the
+closure wait, two scheduler reads, storage and the final no-send check
+must all fit. This is a conservative check at reservation. A later
+shutdown, slower provider or reduced execution budget can still interrupt
+settlement. Verify the installed worker and the observed timing separately.
+
+Rehearse a short link and a scheduler or carrier read that crosses the
+cutoff. Expect an unconfirmed tablet check and refusal before pickup.
+An older reservation without the cutoff cannot start this budgeted call.
+Keep the signed original for reconciliation. Roll back the authority and
+worker together with the line closed. Never replace a spent Job. A call
+admitted in time can finish under its existing limits. Verify the
+alternative after a decline and confirm Stop separately. Preserve any
+earlier claims and reconcile the original visit without redialing.
 
 The authority checks the same reservation, execution and scheduler policy
 before playing the greeting, admitting an affirmative keypad choice,

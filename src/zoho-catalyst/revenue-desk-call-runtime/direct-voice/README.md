@@ -149,7 +149,12 @@ If the platform cannot preserve these, leave the route disabled.
   If the parent instead waits for a [Dial action response](https://www.twilio.com/docs/voice/twiml/dial#action),
   verify the original action and bound that wait separately. If only the
   parent is missing the Job may check again during that original window.
-  Budget up to ten extra read-only checks. Neither a replay nor a new
+  On a phone qualification with a parent budget, a completed parent,
+  verified Live close, final intake, signed answer and successful Dial
+  action can instead leave just the child completion outstanding. Verify
+  it within the same bounded closure wait. Rehearse late delivery and
+  permanent absence. The latter must hold without a request or resend.
+  Budget up to ten extra read-only checks in total. Neither a replay nor a new
   worker's timeout can lengthen the first response window. Both paths
   require screening, final session evidence and a separately witnessed media
   interval and confirmation. A bridge denial vetoes new effects.

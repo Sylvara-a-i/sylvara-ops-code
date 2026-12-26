@@ -13,6 +13,7 @@ const { createDirectSettlementIdentity } = require('../sales-demo/development-jo
 const { catalystSender, mailTarget } = require('../sales-demo/demo-fixture');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
 const { directVisit } = require('./visit');
+const { createJournal } = require('./journal');
 const { prepareSettlement } = require('./terminal-job');
 const { fixture, finalNumber, disputed, NOW } = require('./test-fixture');
 const { split } = require('./split-fixture');
@@ -29,7 +30,7 @@ function load(path, imports, runtime, now) {
   return mod.exports;
 }
 
-function mount(f = fixture(), probe = false) {
+function mount(f = fixture(), probe = false, prepare = prepareSettlement) {
   const { db, state } = f;
   const { release, accountSid, plan } = directVisit(f.options);
   const { visitKey, opensAt, expiresAt } = plan.route;
@@ -91,7 +92,7 @@ function mount(f = fixture(), probe = false) {
       createDirectSettlementIdentity({ ...options, env, ready, now, version: runtime.versions.node }) },
     '../../direct-voice/visit-context': probe ? require('./visit-context') : mailContext(state, counts, runtime, ready, now),
     '../../direct-voice/terminal-job': { prepareSettlement(options, reader, notification) {
-      return prepareSettlement(options, reader, notification, (url, init) => {
+      return prepare(options, reader, notification, (url, init) => {
         counts.reads++;
         assert.equal(init.method, 'GET');
         const call = f.voiceOptions().readCall(url.slice(-39, -5));
@@ -180,6 +181,56 @@ test('the running Job compares the saved request with its original proof before 
   }
 });
 
+test('only the missing signed child completion may use the remaining phone check after parent closure', async () => {
+  for (const outcome of ['late', 'missing', 'stop', 'unbridged', 'original']) {
+    const f = fixture('a', undefined, { mode: 'qualification',
+      ...(outcome !== 'original' && { parentBudgetSeconds: 60 }) });
+    await f.corrected();
+    await f.close();
+    const { state } = f;
+    const Timestamp = new Date(state.at).toUTCString();
+    await f.post('closed', { CallStatus: 'completed', CallDuration: '32' });
+    if (outcome !== 'unbridged') await f.post('exit', { DialCallStatus: 'completed',
+      DialCallSid: 'CA' + '2'.repeat(32), DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
+    const start = state.at;
+    let sleeps = 0;
+    async function pause(ms) {
+      state.at += ms;
+      if (++sleeps !== 5 || outcome === 'missing') return;
+      if (outcome === 'stop') state.active = false;
+      await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', Timestamp, CallDuration: '20' });
+    }
+    const intake = load('./intake', { 'node:timers/promises': { setTimeout: pause } }, process, Date.now);
+    const { context } = load('./visit-context', { './intake': intake }, process, Date.now);
+    const rt = context(f.voiceOptions(), directVisit(f.options));
+    const ready = await rt.within(rt.intake.awaitClosure, null);
+    assert.equal(!!ready, outcome === 'late', outcome);
+    assert.equal(sleeps, { late: 5, missing: 14, stop: 5, unbridged: 4, original: 4 }[outcome]);
+    assert.ok(state.at - start <= 7750);
+    assert.equal(f.count('request') + f.count('notification'), 0);
+  }
+});
+
+test('a phone Job reserves closure time without reopening a completed call for admission', async () => {
+  for (const remaining of [60000, 240000]) {
+    const f = await completed(fixture('a', undefined, { mode: 'qualification', parentBudgetSeconds: 60 }));
+    const { invoke, id, input } = mount(f, true);
+    id.state.remaining = remaining;
+    const { release, selector, keySecret, source } = input;
+    const journal = createJournal({ effects: f.db.open(), release, keySecret });
+    const permit = journal.seal('permit', selector.projectId, selector.operator, selector.revision);
+    assert.equal(await invoke(), 'accepted');
+    const { owner, admitBefore } = await journal.read('settlement', permit);
+    assert.equal(owner, journal.seal('settlement', release, id.record.job_id, admitBefore));
+    // Four bounded reads, a poll, the closure wait and two scheduler reads.
+    const latest = Math.min(f.state.at + remaining, source.route.expiresAt) - 60000 - 37000;
+    assert.ok(Number.isSafeInteger(admitBefore) && admitBefore <= latest);
+    assert.equal(await mount(f, true).invoke(), 'held');
+    assert.equal(f.count('request'), 1);
+    assert.equal(f.count('notification'), 0);
+  }
+});
+
 test('phone qualification stores the corrected request once without a Mail client or notification', async () => {
   const f = await completed(fixture('a', undefined, { mode: 'qualification' }));
   const { counts, id, input, invoke, sender } = mount(f, true);
@@ -204,10 +255,8 @@ test('phone qualification stores the corrected request once without a Mail clien
   assert.equal(f.state.messages.length, 0);
 });
 
-test('the phone-only Job can confirm the corrected request without manufacturing chargeable minutes', async t => {
-  const f = fixture('a', undefined, { mode: 'qualification', handset: true, timing: 'hold' });
-  const s = split(f);
-  await s.dial();
+async function finishHandset(t, s) {
+  const { f } = s;
   const worker = s.render();
   t.after(() => worker.shutdown());
   assert.equal((await s.incoming(worker)).status, 204);
@@ -223,7 +272,13 @@ test('the phone-only Job can confirm the corrected request without manufacturing
   f.state.at = NOW + 32000;
   assert.equal(await f.close(), 'closed');
   await s.finishCarrier();
+}
 
+test('the phone-only Job can confirm the corrected request without manufacturing chargeable minutes', async t => {
+  const f = fixture('a', undefined, { mode: 'qualification', handset: true, timing: 'hold' });
+  const s = split(f);
+  await s.dial();
+  await finishHandset(t, s);
   const { counts, invoke, sender } = mount(f, true);
   assert.equal(sender, undefined);
   assert.equal(await invoke(), 'accepted');
@@ -235,6 +290,66 @@ test('the phone-only Job can confirm the corrected request without manufacturing
   assert.equal(JSON.parse(saved.CONTENT).callbackNumber, finalNumber);
   for (const kind of ['notification', 'submission', 'alias_arrival', 'inbox']) assert.equal(f.count(kind), 0);
   assert.equal(f.state.messages.length, 0);
+});
+
+test('a visit claimed during an empty lookup keeps its original Job across the pickup cutoff', async t => {
+  const f = fixture('a', undefined, { mode: 'qualification', handset: true, timing: 'hold',
+    parentBudgetSeconds: 60, backendTerms: { backendServiceTier: 'default', backendMaxOutputTokens: 32 } });
+  const mounted = {};
+  const s = split(f, mounted);
+  const actual = require('./visit-context');
+  let first = true, waits = 0, runtime;
+  const job = load('./terminal-job', {
+    './visit-context': { ...actual, context(...args) {
+      runtime = actual.context(...args);
+      const { carrier, journal, guard } = runtime;
+      return { ...runtime, carrier: { async original(optional) {
+        const row = await carrier.original(optional);
+        if (first) {
+          first = false;
+          assert.equal(row, null);
+          const { admitBefore } = await journal.read('settlement', guard.permit);
+          assert.ok(f.state.at < admitBefore && admitBefore <= NOW + 2000);
+          // A second process admits the caller before the old empty result arrives.
+          assert.match(await s.carrier('inbound'), /<Play>/);
+          f.state.at = NOW + 2000;
+        }
+        return row;
+      } } };
+    } },
+    'node:timers/promises': { async setTimeout(ms) {
+      // Finish the admitted call before the next worker observation.
+      assert.equal(++waits, 1);
+      f.state.at += ms;
+      assert.match(await s.carrier('notice'), /<Gather /);
+      f.state.at += 5000;
+      const xml = await s.carrier('choice', { Digits: '1' });
+      f.state.hint = xml.match(/X-Sylvara-Link=([a-f0-9]{64})/)[1];
+      await s.carrier('leg', { CallStatus: 'initiated' });
+      f.state.at += 1000;
+      await finishHandset(t, s);
+    } },
+  }, process, Date.now);
+  const probe = mount(f, true, job.prepareSettlement);
+  probe.id.state.remaining = 99000;
+  mounted.line = s.authority({ async readRunningSettlement(signal, reserved) {
+    signal.throwIfAborted();
+    assert.ok(reserved(probe.id.record.job_id));
+    return probe.id.record.job_id;
+  } });
+  const result = await probe.invoke();
+  assert.equal(first, false);
+  assert.equal(waits, 1);
+  assert.equal(result, 'accepted');
+  const { journal, guard } = runtime;
+  const { callKey } = await journal.read('visit', guard.permit);
+  assert.equal((await journal.read('terminal', callKey)).backendCost.status, 'held');
+  assert.equal(f.count('request'), 1);
+  const saved = [...f.db.rows.values()].find(row => row.KIND === 'request');
+  assert.equal(JSON.parse(saved.CONTENT).callbackNumber, finalNumber);
+  assert.equal(f.count('notification'), 0);
+  assert.deepEqual(probe.counts, { resolved: 1, clients: 2, reads: 2, grants: 0, posts: 0 });
+  assert.equal(await mount(f, true).invoke(), 'held');
 });
 
 test('qualification cannot confirm success when the independent no-send read is unavailable', async () => {

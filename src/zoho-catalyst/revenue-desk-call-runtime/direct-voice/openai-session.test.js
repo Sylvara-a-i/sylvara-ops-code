@@ -166,6 +166,81 @@ test('one server decision only, no acceptance by metadata alone or when disabled
     [['/v1/live/sessions/' + sessionId + '/reject', { status_code: 486 }]]);
 });
 
+const observedPolicy = { ...policy, backendServiceTier: 'default', backendMaxOutputTokens: 16 };
+const reported = { model: policy.backendModel, service_tier: 'default', max_output_tokens: 16 };
+
+test('a missing or substituted backend term prevents the initial screening release', async () => {
+  for (const change of [{ service_tier: undefined }, { service_tier: 'auto' }, { service_tier: 'priority' },
+    { max_output_tokens: null }, { max_output_tokens: undefined }, { max_output_tokens: 17 }]) {
+    const f = fixture({ policy: observedPolicy });
+    assert.equal(await f.accept(), 'attached');
+    const session = f.snapshot();
+    Object.assign(session.delegation.responses, change);
+    assert.equal(await f.send('session.started', { session }), 'hold');
+    assert.equal(f.actions.includes('start'), false);
+    assert.equal(f.sent.length + f.tools.length, 0);
+    assert.equal(f.requests.filter(row => row.path.endsWith('/hangup')).length, 1);
+  }
+});
+
+test('a per-response maximum preserves the peak, counts replay once and never constrains the aggregate', async () => {
+  for (const peak of [16, 17]) {
+    const f = fixture({ policy: observedPolicy });
+    await f.start();
+    for (let i = 0; i < 17; i++) {
+      const id = 'resp_' + i;
+      const output = i === 0 ? peak : i === 1 ? 24 - peak : 1;
+      assert.equal(await f.response('response.created', { response: { id } }), 'pending');
+      const event = JSON.stringify({ type: 'response.event', event_id: 'done_' + i, delegation_id: 'task',
+        event: { type: 'response.completed', response: { id, status: 'completed', ...reported,
+          usage: { input_tokens: 2, output_tokens: output, total_tokens: 2 + output } } } });
+      assert.equal(await f.receive(event), 'completed');
+      assert.equal(await f.receive(event), 'replay');
+    }
+    assert.equal(await f.close(), 'closed');
+    const [terminal] = f.terminals;
+    assert.deepEqual(terminal.backendCost, { responseCount: 17, peakOutputTokens: peak,
+      status: peak === 16 ? 'matched' : 'held' });
+    assert.deepEqual(terminal.backendTokens, { inputTokens: 34, outputTokens: 39 });
+  }
+});
+
+test('cost metadata can hold independently of a verified call, never excuse a changed safety setting', async () => {
+  for (const [started, finished, closed] of [[{ model: 'other' }, {}, {}], [{}, { model: 'other' }, {}],
+    [{}, { service_tier: null }, {}], [{}, { max_output_tokens: 32 }, {}], [{}, {}, { service_tier: 'priority' }],
+    [{}, {}, { include_input_audio: true }]]) {
+    const f = fixture({ policy: observedPolicy });
+    await f.start();
+    await f.response('response.created', { response: { id: 'first', ...started } });
+    assert.equal(await f.response('response.completed', { response: { id: 'first', status: 'completed',
+      ...reported, ...finished, usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } } }), 'completed');
+    const session = f.snapshot();
+    Object.assign(session.delegation.responses, closed);
+    assert.equal(await f.close({ session }), closed.include_input_audio ? 'hold' : 'closed');
+    assert.equal(f.terminals[0].verified, !closed.include_input_audio);
+    assert.deepEqual(f.terminals[0].backendCost, { responseCount: 1, peakOutputTokens: 1, status: 'held' });
+  }
+});
+
+test('quiet calls, withdrawal and interrupted work never attest a complete backend observation', async () => {
+  for (const kind of ['quiet', 'withdraw', 'incomplete']) {
+    const f = fixture({ policy: observedPolicy });
+    await f.start();
+    if (kind !== 'quiet') await f.begin();
+    if (kind === 'withdraw') assert.equal(await f.call({}, 'withdraw_consent'), 'hold');
+    if (kind === 'incomplete') {
+      assert.equal(await f.call(), 'received');
+      assert.equal(await f.response('response.incomplete', { response: { id: 'first', status: 'incomplete',
+        ...reported, usage: { input_tokens: 2, output_tokens: 16, total_tokens: 18 } } }), 'hold');
+    }
+    assert.equal(await f.close(), kind === 'quiet' ? 'closed' : 'hold');
+    assert.equal(f.sent.length, 0);
+    assert.deepEqual(f.tools.map(row => row.name), kind === 'withdraw' ? ['withdraw_consent'] : []);
+    assert.deepEqual(f.terminals[0].backendCost, { status: 'held', responseCount: kind === 'incomplete' ? 1 : 0,
+      peakOutputTokens: kind === 'incomplete' ? 16 : null });
+  }
+});
+
 test('accept, attach, verify, process one authorized tool and read final cumulative usage once', async () => {
   const f = fixture();
   await f.start();
@@ -173,6 +248,8 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
   assert.equal(f.socket().path, '/v1/live/sessions/' + sessionId + '/attach');
   const snapshot = f.snapshot();
   assert.equal(snapshot.model, 'gpt-live-1.2');
+  assert.equal(Object.hasOwn(snapshot.delegation.responses, 'service_tier'), false);
+  assert.equal(Object.hasOwn(snapshot.delegation.responses, 'max_output_tokens'), false);
   assert.equal(snapshot.store, false);
   assert.equal(snapshot.audio.format, undefined);
   assert.deepEqual(snapshot.delegation.responses.tools.map(t => t.name), ['submit_intake', 'withdraw_consent']);
@@ -205,6 +282,7 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
   assert.equal(f.terminals[0].verified, true);
   assert.equal(f.terminals[0].usageSeconds, 60);
   assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 108, outputTokens: 19 });
+  assert.equal(Object.hasOwn(f.terminals[0], 'backendCost'), false);
   assert.equal(JSON.stringify(f.terminals).includes('discard'), false);
   assert.equal(f.requests.length, 1);
   assert.equal(f.closes(), 1);

@@ -2,10 +2,10 @@
 
 [The adapter](openai-session.js) is disabled by default. It installs no
 listener, credentials or route. Run the following in this directory with
-Node 24. Both suites use synthetic data and injected transports.
+Node 24. These suites use synthetic data and injected transports.
 
 ```sh
-node --test openai-session.test.js openai-transport.test.js
+node --test openai-session.test.js openai-transport.test.js handset.test.js
 ```
 
 ## Before allowing a call
@@ -132,6 +132,35 @@ category and a duplicate completion. Confirm the original request remains
 single and no counter or raw provider event appears on the tablet. On a
 mismatch drain the visit and restore both prior builds together. Do not
 replace an existing terminal receipt.
+
+## Optional backend check for a fictional qualification
+
+Leave both policy fields absent for the original protocol. A new owner-approved
+qualification may specify `backendServiceTier` as `default` (standard) and
+`backendMaxOutputTokens` as a safe integer of at least 16. There is no
+selected maximum. Verify the particular backend supports the chosen value.
+Both private hosts bind the pair to the approved configuration. The
+[accept request](https://developers.openai.com/api/reference/resources/live/subresources/sessions/methods/accept)
+sets `service_tier` and `max_output_tokens` under `delegation.responses`.
+Require the model and both settings in the initial `session.started`
+snapshot before releasing screening.
+
+Read `backendCost` only on the original private terminal. Its `responseCount`
+counts distinct correlated responses with usable token totals, including
+continuations and any measured interrupted work. Its `peakOutputTokens` is
+null when none were measured. A `matched` status requires a verified close,
+at least one response and matching model, tier and limit on each final
+response and the closing snapshot. Any reported creation-time conflict or
+output over the maximum also leaves the status `held`. Missing new cost
+fields after startup keep costs under review without invalidating a correct
+request. The original safety checks, withdrawal and Stop still apply.
+
+Before relying on this check, verify the [sideband events](https://developers.openai.com/api/reference/resources/live/sideband-websocket)
+on an authorized qualification. Compare the independent terminal read with
+the approved release and supplier records. A match cannot prove the invoice
+or cap a call. Input, additional responses and active Live time including
+silence still need a separate budget. On drift withhold further tests and
+restore the prior pair of builds with the line disabled.
 
 ## Reviewed text for a fictional qualification
 

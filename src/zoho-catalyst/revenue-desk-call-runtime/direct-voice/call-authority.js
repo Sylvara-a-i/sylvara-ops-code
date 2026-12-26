@@ -6,7 +6,8 @@ const { HEX } = require('../sales-demo/visit-journal');
 const { createHostReceiver } = require('./host-link');
 const { observationStages } = require('./supervision');
 const { requireArchive, authorizeReview, saveReview } = require('./conversation-archive');
-const { policyDigest, verifyIncoming, token, toolArguments, verifyBackendTokens } = require('./openai-protocol');
+const { policyDigest, verifyIncoming, token, toolArguments, verifyBackendTokens,
+  sidebandEventLimit } = require('./openai-protocol');
 
 function signedPacket(payload, webhookSecret, nowMs) {
   const { body, headers } = payload;
@@ -17,7 +18,24 @@ function signedPacket(payload, webhookSecret, nowMs) {
   return verifyIncoming({ rawBody, headers: new Headers(headers), webhookSecret, nowMs });
 }
 
-function terminalEvidence(data) {
+function checkBackendCost({ backendCost, backendTokens, verified }, policy) {
+  exact(backendCost, ['status', 'responseCount', 'peakOutputTokens']);
+  const { status, responseCount, peakOutputTokens: peak } = backendCost;
+  // Every measured response has a creation and a result. Independently
+  // reject impossible summaries before they reach the terminal journal.
+  check(Number.isSafeInteger(responseCount) && responseCount >= 0 && 2 * responseCount + 2 <= sidebandEventLimit);
+  if (!responseCount) {
+    check(peak === null && (backendTokens === null || (!backendTokens.inputTokens && !backendTokens.outputTokens)));
+  } else {
+    check(Number.isSafeInteger(peak) && peak >= 0 && peak <= backendTokens?.outputTokens
+      && backendTokens.outputTokens <= responseCount * peak);
+  }
+  check(status === 'held' || (status === 'matched' && verified && responseCount > 0
+    && peak <= policy.backendMaxOutputTokens));
+  return Object.freeze({ status, responseCount, peakOutputTokens: peak });
+}
+
+function terminalEvidence(data, policy) {
   const { reason, usageSeconds, verified, backendTokens } = data;
   if (backendTokens === null) check(verified === false);
   else verifyBackendTokens(backendTokens);
@@ -25,7 +43,8 @@ function terminalEvidence(data) {
     && typeof verified === 'boolean'
     && (usageSeconds === null || (Number.isSafeInteger(usageSeconds) && usageSeconds >= 0))
     && (!verified || (reason === 'remote_hangup' && usageSeconds > 0)));
-  return { eventId: token(data.eventId), reason, usageSeconds, verified, backendTokens };
+  return { eventId: token(data.eventId), reason, usageSeconds, verified, backendTokens,
+    ...(policy.backendServiceTier && { backendCost: checkBackendCost(data, policy) }) };
 }
 
 // Stateless Catalyst side. Each request can reach a fresh process. A new
@@ -172,8 +191,9 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
       await saveReview(scope, command, token(payload.eventId), payload.review, archive, signal);
     } else {
       check(action === 'terminal');
-      exact(payload, [...names, 'eventId', 'reason', 'usageSeconds', 'verified', 'backendTokens']);
-      const evidence = terminalEvidence(payload);
+      exact(payload, [...names, 'eventId', 'reason', 'usageSeconds', 'verified', 'backendTokens',
+        ...(policy.backendServiceTier ? ['backendCost'] : [])]);
+      const evidence = terminalEvidence(payload, policy);
       check(await allow('terminal') && await handlers.onTerminal({ ...evidence, signal }));
     }
     return 'ok';
