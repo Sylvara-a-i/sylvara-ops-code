@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { renderTablet } = require('../sales-demo/development-tablet');
-const { hangup } = require('./twilio');
+const { hangup, reject } = require('./twilio');
 const { directVisit, deliveryVisit } = require('./visit');
 const { createDirectHost, createDirectVoice, createVisitDelivery, createVisitAnalytics } = require('./index');
 const { fixture, disputed, NOW, parent, finalNumber, pendingAssignment } = require('./test-fixture');
@@ -64,7 +64,7 @@ for (const first of ['carrier', 'session']) {
 test('only the original admitted parent can mark a visit as having received its call', async () => {
   const f = fixture();
   assert.equal((await f.read()).callStarted, undefined);
-  assert.equal(await f.post('inbound', { To: finalNumber }), hangup);
+  assert.equal(await f.post('inbound', { To: finalNumber }), reject);
   assert.equal((await f.read()).callStarted, undefined);
   await f.dial();
   assert.deepEqual(await f.read(), { revision: f.scope.revision, linkedUntil: NOW + 120000,
@@ -140,7 +140,7 @@ test('only the approved cue and duration can enter the second step or be replaye
   for (const change of [{ durationMs: 801 }, { url: cue.url + '.new' }, { sha256: 'd'.repeat(64) }]) {
     const changed = { ...carrier, keypadCue: { ...cue, ...change } };
     assert.notEqual(directVisit({ ...f.options, carrier: changed }).release, release);
-    assert.equal(await f.post('inbound', {}, f.voice({ carrier: changed })), hangup);
+    assert.equal(await f.post('inbound', {}, f.voice({ carrier: changed })), reject);
   }
   assert.equal(f.db.rows.size, 2);
   const ready = await gather(f);
@@ -213,7 +213,7 @@ test('a cue cannot reopen an early, expired, malformed, withdrawn or stopped cho
 test('notice and keypad checks reserve the cue before promising time to collect input', async () => {
   assert.match(await budgeted(46).post('inbound'), /<Play>/);
   const short = cued({ mode: 'qualification', parentBudgetSeconds: 46 });
-  assert.equal(await short.post('inbound'), hangup);
+  assert.equal(await short.post('inbound'), reject);
   for (const options of [{}, { mode: 'qualification', parentBudgetSeconds: 60 }]) {
     const f = cued(options);
     assert.match(await f.post('inbound'), /<Play>/);
@@ -322,7 +322,7 @@ test('a qualification parent budget accounts for time before ingress and preserv
   assert.match(await delayed.consent(), /timeLimit="29"/);
   const late = budgeted(68);
   late.state.at += 30000;
-  assert.equal(await late.post('inbound'), hangup);
+  assert.equal(await late.post('inbound'), reject);
   assert.equal(late.count('admission'), 0);
   for (const Digits of ['0', '1']) {
     const f = budgeted(68);
@@ -392,7 +392,7 @@ test('loss of either preparation receipt during the last inbound approval withho
     const greeting = await f.post('inbound', {}, voice);
     assert.equal(checks, 4);
     assert.ok(!greeting.includes('<Play>'));
-    assert.equal(greeting, hangup);
+    assert.equal(greeting, reject);
   }
 });
 
@@ -403,7 +403,7 @@ test('a delayed inbound or screening callback cannot spend another Call read', a
   const voice = f.voice({ readCall() { reads++; return null; } });
   const id = JSON.parse(f.incoming().rawBody).data.sip_headers.find(row => row.name === 'Call-ID').value;
   for (const step of ['inbound', 'screen']) {
-    assert.equal(await f.post(step, step === 'screen' ? { SipCallId: id } : {}, voice), hangup);
+    assert.equal(await f.post(step, step === 'screen' ? { SipCallId: id } : {}, voice), step === 'inbound' ? reject : hangup);
     assert.equal(reads, 0, step);
   }
 });
@@ -416,7 +416,7 @@ test('a withdrawn visit during an inbound Call lookup permits no retry', async (
     f.state.suspended = true;
     return null;
   } });
-  assert.equal(await f.post('inbound', {}, voice), hangup);
+  assert.equal(await f.post('inbound', {}, voice), reject);
   assert.equal(reads, 1);
   assert.equal(f.count('admission'), 0);
 });
@@ -433,11 +433,11 @@ test('disabled, stale and ambiguous configurations have no call effects', async 
     { carrier: { ...carrier, notice: 'https://media.example.invalid/other' } },
     { policy: { ...policy, instructions: 'other' } },
     { selected: undefined }, { readApproval: () => [] }]) {
-    assert.equal(await f.post('inbound', {}, f.voice(change)), hangup);
+    assert.equal(await f.post('inbound', {}, f.voice(change)), reject);
   }
   for (const field of ['noticeVerified', 'recordingDisabled', 'internalOnly', 'preMediaIsolation', 'alternativeVerified']) {
     f.state.grant = { [field]: false };
-    assert.equal(await f.post('inbound'), hangup);
+    assert.equal(await f.post('inbound'), reject);
   }
   assert.equal(f.db.rows.size, 2);
 });
@@ -446,14 +446,14 @@ test('signature covers the exact URL and all fields, wrong account, line, caller
   const f = fixture();
   for (const input of [{ To: finalNumber }, { From: finalNumber }, { RecordingUrl: 'ignored' },
     { AccountSid: 'AC' + '9'.repeat(32) }, { ParentCallSid: parent }, { Digits: '1' }]) {
-    assert.equal(await f.post('inbound', input), hangup);
+    assert.equal(await f.post('inbound', input), reject);
   }
   for (const suffix of ['&Caller=invalid', '&callsid=' + parent, '&Malformed=%ff', '&Extra=%00']) {
     const input = f.twilio('inbound');
     input.rawBody = Buffer.concat([input.rawBody, Buffer.from(suffix)]);
-    assert.equal(await f.voice().twilio('inbound', input), hangup);
+    assert.equal(await f.voice().twilio('inbound', input), reject);
   }
-  assert.equal(await f.voice().twilio('inbound', f.twilio('notice')), hangup);
+  assert.equal(await f.voice().twilio('inbound', f.twilio('notice')), reject);
   assert.equal(f.db.rows.size, 2);
 });
 
@@ -521,7 +521,7 @@ test('a signed hangup during the greeting or before accept overrules stale activ
 test('a visit veto before inbound survives restart and blocks the first media instruction', async () => {
   const f = fixture();
   assert.equal(await f.voice().stop(), 'restoration_pending');
-  assert.equal(await f.post('inbound'), hangup);
+  assert.equal(await f.post('inbound'), reject);
   assert.equal(await f.read(), null);
   assert.equal(f.count('admission'), 0);
   assert.deepEqual(f.state.end, []);
@@ -732,7 +732,7 @@ test('simultaneous companies keep conflicting callbacks, approvals and receipts 
   const b = fixture('b', a.db, { secondLine: true });
   const visits = [a, b];
   // The same inbound caller and same controlled mailbox are intentional.
-  assert.equal(await b.voice().twilio('inbound', a.twilio('inbound')), hangup);
+  assert.equal(await b.voice().twilio('inbound', a.twilio('inbound')), reject);
   await Promise.all(visits.map(f => f.dial()));
   for (const [f, other] of [[a, b], [b, a]]) {
     assert.equal(await f.voice().incoming(other.incoming()), 'held');

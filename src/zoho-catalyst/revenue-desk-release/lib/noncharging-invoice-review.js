@@ -11,6 +11,25 @@ function held(reason) {
   return Object.freeze({ ...disabled, evidenceStatus: 'held', reason });
 }
 
+// Each ledger read runs its own transaction. Check writes on this handle,
+// commits by other handles and changes to the connection's read-only mode.
+function ledgerVersion(db) {
+  return db.prepare('SELECT total_changes() AS localWrites, data_version AS externalWrites, '
+    + 'query_only AS readOnly FROM pragma_data_version, pragma_query_only');
+}
+
+// Pin the evidence before the first clock read. A change at either end of
+// the comparison invalidates the result, even when every amount matches.
+function watchReview(db, version, input, before = version.get()) {
+  const snapshot = structuredClone(input);
+  function drift() {
+    if (!same(snapshot, input)) return held('independent_readback');
+    if (db.isTransaction || !same(before, version.get())) return held('ledger_changed');
+    return null;
+  }
+  return { snapshot, drift };
+}
+
 function exact(record, fields) {
   if (!record || Object.getPrototypeOf(record) !== Object.prototype
     || Reflect.ownKeys(record).length !== fields.length) return false;
@@ -99,9 +118,14 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs, initial
   const owner = Object.freeze({ ...scope });
   const target = Object.freeze({ ...mapping });
   const ledger = createMonthlyUsageLedger(db, owner);
+  const version = ledgerVersion(db);
 
   function compare(batch, evidence) {
+    if (db.isTransaction) return held('ledger_changed');
+    const { drift } = watchReview(db, version, { batch, evidence });
     const at = now();
+    const changed = drift();
+    if (changed) return changed;
     const initial = Object.hasOwn(evidence ?? {}, 'initial');
     const baseOnly = initial || Object.hasOwn(evidence ?? {}, 'renewal');
     const baseFields = initial ? ['initial'] : baseOnly ? ['renewal'] : [];
@@ -181,6 +205,8 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs, initial
       return held('usage_unresolved');
     }
     const finished = now();
+    const stale = drift();
+    if (stale) return stale;
     if (!timestamp(finished) || finished < at || finished - batch.observedAtMs > maxAgeMs) {
       return held('independent_readback');
     }
@@ -223,10 +249,7 @@ function reserveEvidence(used, { billing, books, processor, initial }) {
  * A partial match has no count. This comparison creates no durable claims.
  */
 function createCompanyInvoiceReview({ db, companies, now, maxAgeMs }) {
-  // Each underlying ledger comparison has its own read transaction. Compare
-  // both local writes and commits from other connections on the same handle.
-  const version = db.prepare('SELECT total_changes() AS localWrites, data_version AS externalWrites, '
-    + 'query_only AS readOnly FROM pragma_data_version, pragma_query_only');
+  const version = ledgerVersion(db);
   if (version.get().readOnly !== 1 || !Array.isArray(companies) || companies.length < 2) {
     throw new TypeError('Read-only ledger and fixed companies required');
   }
@@ -247,10 +270,12 @@ function createCompanyInvoiceReview({ db, companies, now, maxAgeMs }) {
       if (!Array.isArray(packets) || packets.length !== count) return held('company_set_incomplete');
       const before = version.get();
       if (!before.readOnly || db.isTransaction) return held('ledger_changed');
-      const snapshot = structuredClone(packets);
+      const { snapshot, drift } = watchReview(db, version, packets, before);
       const pending = new Map(reviewers);
       const used = new Set();
       const started = now();
+      const changed = drift();
+      if (changed) return changed;
       let oldest = started;
       for (const packet of snapshot) {
         const client = packet?.evidence?.scope?.clientId;
@@ -263,9 +288,11 @@ function createCompanyInvoiceReview({ db, companies, now, maxAgeMs }) {
         oldest = Math.min(oldest, packet.batch.observedAtMs);
       }
       const finished = now();
-      if (!timestamp(started) || !timestamp(finished) || finished < started || finished - oldest > maxAgeMs
-        || !same(snapshot, packets)) return held('independent_readback');
-      if (db.isTransaction || !same(before, version.get())) return held('ledger_changed');
+      const stale = drift();
+      if (stale) return stale;
+      if (!timestamp(started) || !timestamp(finished) || finished < started || finished - oldest > maxAgeMs) {
+        return held('independent_readback');
+      }
       return Object.freeze({ ...disabled, evidenceStatus: 'synthetic_match', invoiceReview: 'pending',
         companyCount: count, invoiceCount: count, chargeCount: count, postingCount: count });
     } catch { return held('review_unavailable'); }

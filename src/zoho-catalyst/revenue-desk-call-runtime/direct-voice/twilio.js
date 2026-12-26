@@ -11,7 +11,14 @@ const account = /^AC[a-fA-F0-9]{32}$/;
 const call = /^CA[a-fA-F0-9]{32}$/;
 const routes = ['inbound', 'notice', 'choice', 'leg', 'screen', 'exit', 'closed'];
 const xml = value => '<Response>' + value + '</Response>';
+const reject = xml('<Reject/>');
 const hangup = xml('<Hangup/>');
+
+// Hangup as the first verb answers a ringing call. Only the initial
+// webhook can reject before pickup. Never select this from POST fields.
+function refusal(step) {
+  return step === 'inbound' ? reject : hangup;
+}
 
 // Pick a single verifier at startup. An incoming header can confirm the
 // approved key and algorithm, but it cannot select another credential.
@@ -149,4 +156,4 @@ function createTwilio(carrier, mode) {
   return Object.freeze({ read, play, collect, decline, dial, matchesTarget, targets, bridge: xml('') });
 }
 
-module.exports = { createTwilio, hangup, progressTime, ringSeconds, routes: Object.freeze(routes) };
+module.exports = { createTwilio, hangup, reject, refusal, progressTime, ringSeconds, routes: Object.freeze(routes) };

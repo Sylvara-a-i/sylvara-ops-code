@@ -7,7 +7,7 @@ const { linkFor, directVisits: { findLink, selectedStart } } = require('../sales
 const { HEX } = require('../sales-demo/visit-journal');
 const { createOperatorReceiver } = require('./operator-link');
 const { createWebhooks } = require('./webhooks');
-const { hangup } = require('./twilio');
+const { refusal } = require('./twilio');
 
 function channelProof(entry) {
   const { scope: { visit, journal }, channel, credential, operatorUrl, operatorCredential } = entry;
@@ -180,7 +180,7 @@ function bindEntry(entry, bind, initial, previousRelease) {
   const operatorHandle = createOperatorReceiver({ url, credential, timeoutMs, now, release: visit.release },
     selector, bound);
   const closedCarrier = createWebhooks({ base: target.routing.base, stopped: () => true,
-    timeoutMs: scope.timeoutMs, twilio: async (_, packet) => { await packet; return hangup; } });
+    timeoutMs: scope.timeoutMs, twilio: async (step, packet) => { await packet; return refusal(step); } });
   return { ...configured, owner: bound, operatorHandle, closedCarrier };
 }
 

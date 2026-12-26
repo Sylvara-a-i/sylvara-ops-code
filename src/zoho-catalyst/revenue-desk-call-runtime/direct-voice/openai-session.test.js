@@ -60,7 +60,9 @@ function fixture(options = {}) {
   const snapshot = () => ({ ...structuredClone(requests[0].body.session), id: sessionId, status: 'active' });
   const send = (type, data) => session.receive(JSON.stringify({ type, event_id: 'evt_' + ++seq, ...data }));
   const response = (type, data) => send('response.event', { delegation_id: 'task', event: { type, ...data } });
-  const begin = () => response('response.created', { response: { id: 'resp_' + seq } });
+  const begin = () => response('response.created', { response: { id: 'first' } });
+  const finish = () => response('response.completed', { response: { id: 'first', status: 'completed',
+    usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } });
   const call = (data = args, name = 'submit_intake', id = 'tool_1') => response('response.output_item.done',
     { item: { type: 'function_call', name, arguments: typeof data === 'string' ? data : JSON.stringify(data),
       status: 'completed', call_id: id } });
@@ -71,7 +73,7 @@ function fixture(options = {}) {
     assert.equal(await session.accept(), 'attached');
     assert.equal(await send('session.started', { session: snapshot() }), 'ready');
   }
-  return { ...session, snapshot, start, send, response, begin, call, close, requests, actions,
+  return { ...session, snapshot, start, send, response, begin, finish, call, close, requests, actions,
     tools, terminals, sent, socket: () => connection, closes: () => closed };
 }
 
@@ -186,12 +188,14 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
     event: { type: 'response.output_item.done', item: { type: 'function_call', name: 'submit_intake',
       arguments: JSON.stringify(args), status: 'completed', call_id: 'first' } } });
   assert.deepEqual(await Promise.all([f.receive(item), f.receive(item)]), ['received', 'replay']);
+  assert.equal(f.tools.length + f.sent.length, 0);
+  await f.response('response.completed', { response: { id: 'resp_synthetic', status: 'completed',
+    usage: { input_tokens: 100, output_tokens: 17, total_tokens: 117 } } });
   assert.equal(f.tools.length, 1);
+  assert.equal(f.tools[0].eventId, 'tool_a');
   assert.deepEqual(f.tools[0].args, args);
   assert.deepEqual(f.sent, [{ type: 'response.item.create', item: {
     type: 'function_call_output', call_id: 'first', output: '{"status":"received"}' } }, { type: 'response.create' }]);
-  await f.response('response.completed', { response: { id: 'resp_synthetic', status: 'completed',
-    usage: { input_tokens: 100, output_tokens: 17, total_tokens: 117 } } });
   assert.equal(await f.response('response.created', { response: { id: 'continued' } }), 'pending');
   assert.equal(await f.response('response.completed', { response: { id: 'continued', status: 'completed',
     usage: { input_tokens: 8, output_tokens: 2, total_tokens: 10 } } }), 'completed');
@@ -206,14 +210,118 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
   assert.equal(f.closes(), 1);
 });
 
+test('a finished function item cannot save or acknowledge an interrupted response', async () => {
+  const usage = { input_tokens: 3, output_tokens: 1, total_tokens: 4 };
+  for (const [status, id, measured, subtotal] of [
+    ['incomplete', 'second', usage, true], ['cancelled', 'second', usage, true],
+    ['failed', 'second', null, false], ['incomplete', 'second', null, false],
+    ['incomplete', 'second', { ...usage, total_tokens: 5 }, false],
+    ['incomplete', 'wrong', usage, false], ['completed', 'wrong', usage, false],
+    ['completed', 'second', null, false],
+  ]) {
+    const f = fixture();
+    await f.start();
+    await f.begin();
+    await f.finish();
+    await f.response('response.created', { response: { id: 'second' } });
+    assert.equal(await f.call(), 'received');
+    const cutoff = () => f.response('response.' + status, { response: { id, status, usage: measured } });
+    assert.equal(await cutoff(), 'hold');
+    assert.equal(await cutoff(), 'hold');
+    assert.equal(f.tools.length + f.sent.length, 0);
+    assert.equal(f.requests.length, 2);
+    assert.equal(await f.close(), 'hold');
+    assert.equal(f.terminals.length, 1);
+    assert.equal(f.terminals[0].verified, false);
+    assert.equal(f.terminals[0].usageSeconds, 60);
+    assert.deepEqual(f.terminals[0].backendTokens, subtotal
+      ? { inputTokens: 8, outputTokens: 3 } : { inputTokens: 5, outputTokens: 2 });
+  }
+});
+
+test('incomplete arguments cannot execute, even if a completed response follows', async () => {
+  for (const status of ['incomplete', 'completed']) {
+    const f = fixture();
+    await f.start();
+    await f.begin();
+    await f.response('response.output_item.done', { item: {
+      type: 'function_call', name: 'submit_intake', call_id: 'partial', status: 'incomplete', arguments: '{',
+    } });
+    assert.equal(await f.response('response.' + status, { response: { id: 'first', status,
+      usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } } }), 'hold');
+    assert.equal(f.tools.length + f.sent.length, 0);
+    assert.equal(await f.close(), 'hold');
+    assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 2, outputTokens: 1 });
+    assert.equal(f.terminals[0].verified, false);
+  }
+});
+
+test('no final response, no final usage or an unrelated cutoff never imply successful intake', async () => {
+  for (const mode of ['close', 'lost_close', 'unmatched', 'withdraw']) {
+    const f = fixture();
+    await f.start();
+    await f.begin();
+    await f.call();
+    if (mode === 'withdraw') {
+      await f.send('response.event', { delegation_id: 'stop',
+        event: { type: 'response.created', response: { id: 'stop_now' } } });
+      await f.send('response.event', { delegation_id: 'stop', event: {
+        type: 'response.output_item.done', item: { type: 'function_call', name: 'withdraw_consent',
+          call_id: 'withdraw', arguments: '{}', status: 'completed' },
+      } });
+    } else if (mode !== 'close') {
+      assert.equal(await f.send('response.event', { delegation_id: mode === 'unmatched' ? null : 'task',
+        event: { type: 'response.incomplete', response: { id: 'first', status: 'incomplete', usage: null } } }), 'hold');
+    }
+    if (mode === 'lost_close') {
+      await f.disconnect();
+      assert.equal(f.terminals.length, 0);
+    } else {
+      assert.equal(await f.close(), 'hold');
+      assert.equal(f.terminals[0].verified, false);
+      assert.equal(f.terminals[0].backendTokens, null);
+    }
+    assert.deepEqual(f.tools.map(input => input.name), mode === 'withdraw' ? ['withdraw_consent'] : []);
+    assert.equal(f.sent.length, 0);
+  }
+});
+
+test('a final frame already queued at completion blocks intake while retaining the observed usage', async () => {
+  const f = fixture();
+  await f.start();
+  await f.begin();
+  await f.call();
+  assert.deepEqual(await Promise.all([f.finish(), f.close()]), ['hold', 'hold']);
+  assert.equal(f.tools.length + f.sent.length, 0);
+  assert.equal(f.terminals[0].verified, false);
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 5, outputTokens: 2 });
+});
+
+test('a later cutoff preserves the previously accepted intake without repeating it or confirming delivery', async () => {
+  const f = fixture();
+  await f.start();
+  await f.begin();
+  await f.call();
+  assert.equal(await f.finish(), 'completed');
+  assert.equal(f.tools.length, 1);
+  await f.response('response.created', { response: { id: 'continued' } });
+  assert.equal(await f.response('response.incomplete', { response: { id: 'continued', status: 'incomplete',
+    usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } } }), 'hold');
+  assert.equal(await f.close(), 'hold');
+  assert.equal(f.tools.length, 1);
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.terminals[0].verified, false);
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 8, outputTokens: 3 });
+});
+
 test('another completion cannot settle a requested continuation whose first frame never arrived', async () => {
   const f = fixture();
   await f.start();
   const completed = id => ({ id, status: 'completed', usage: { input_tokens: 4, output_tokens: 1, total_tokens: 5 } });
   await f.response('response.created', { response: { id: 'initial' } });
   assert.equal(await f.call(), 'received');
-  assert.equal(f.sent.at(-1).type, 'response.create');
   assert.equal(await f.response('response.completed', { response: completed('initial') }), 'completed');
+  assert.equal(f.sent.at(-1).type, 'response.create');
   for (const type of ['response.created', 'response.completed']) {
     await f.send('response.event', { delegation_id: 'unrelated', event: { type, response: completed('other') } });
   }
@@ -451,7 +559,8 @@ test('a lost accept or tool acknowledgment cannot replay or allow a second effec
   const g = fixture({ onTool() { calls++; throw new Error('private'); } });
   await g.start();
   await g.begin();
-  assert.equal(await g.call(), 'hold');
+  assert.equal(await g.call(), 'received');
+  assert.equal(await g.finish(), 'hold');
   assert.equal(await g.call(), 'hold');
   assert.equal(calls, 1);
   assert.deepEqual(g.sent, []);
@@ -467,7 +576,8 @@ test('Stop wins during an asynchronous authorization check, and prevents both la
   } });
   await f.start();
   await f.begin();
-  const tool = f.call();
+  assert.equal(await f.call(), 'received');
+  const tool = f.finish();
   await waiting.promise;
   await f.stop();
   release.resolve(true);
@@ -488,7 +598,8 @@ test('withdrawal on the same sideband interrupts pending permission and leaves o
   } });
   await f.start();
   await f.begin();
-  const pending = f.call();
+  assert.equal(await f.call(), 'received');
+  const pending = f.finish();
   await waiting.promise;
   const created = f.send('response.event', { delegation_id: 'stop',
     event: { type: 'response.created', response: { id: 'resp_stop' } } });
@@ -512,7 +623,8 @@ test('terminal and tool effects require fresh authorization even after a valid s
     await f.start();
     if (action === 'tool') {
       await f.begin();
-      assert.equal(await f.call(), 'hold');
+      assert.equal(await f.call(), 'received');
+      assert.equal(await f.finish(), 'hold');
     } else assert.equal(await f.close(), 'hold');
     assert.equal(f.tools.length + f.terminals.length, 0);
   }
@@ -533,7 +645,7 @@ test('late or conflicting decisions, repeated tool IDs and altered replay eviden
   await g.begin();
   await g.call();
   assert.equal(await g.call({ ...args, revision: 2 }), 'hold');
-  assert.equal(g.tools.length, 1);
+  assert.equal(g.tools.length + g.sent.length, 0);
   const h = fixture();
   await h.start();
   const first = { type: 'session.usage.updated', event_id: 'usage', usage: { seconds: 3 } };

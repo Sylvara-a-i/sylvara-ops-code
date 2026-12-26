@@ -13,7 +13,7 @@ const { operatorClient, post, relay } = require('./authority-fixture');
 const { fixture, pendingAssignment, sharedJournal, disputed, finalNumber, NOW } = require('./test-fixture');
 const { signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
-const { hangup } = require('./twilio');
+const { hangup, reject } = require('./twilio');
 
 const signal = () => AbortSignal.timeout(4000);
 const unavailable = { message: 'Development call authority unavailable.' };
@@ -399,7 +399,7 @@ test('the restricted scheduler reader checks the private reservation before any 
   assert.equal(await connect(cold('mounted')).inspect(), 'job_observed');
   assert.equal(state.schedulerReads, 1);
   job.record.job_meta_details.job_config.number_of_retries = 1;
-  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(await live.carrier('inbound'), reject);
   assert.equal(state.schedulerReads, 2);
   assert.equal(await pending.journal.read('visit', pending.permit), null);
   job.record.job_meta_details.job_config.number_of_retries = 0;
@@ -457,7 +457,7 @@ test('a late inbound call cannot spend the visit on a greeting that cannot lead 
   assert.equal(await client.link(), 'prepared');
   await arm();
   state.at = initial.source.route.expiresAt - 32999;
-  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(await live.carrier('inbound'), reject);
   assert.equal(await pending.journal.read('visit', pending.permit), null);
   assert.equal(state.schedulerReads, 0);
   assert.equal(await client.stop(), 'restoration_pending');
@@ -519,7 +519,7 @@ test('time spent confirming the Job can close admission at each step', async () 
       return [observation];
     };
     if (step === 'inspection') assert.equal(await client.inspect(), 'job_unconfirmed');
-    else if (step === 'inbound') assert.equal(await live.carrier('inbound'), hangup);
+    else if (step === 'inbound') assert.equal(await live.carrier('inbound'), reject);
     else assert.equal(await live.carrier('choice', { Digits: '1' }), hangup);
     assert.equal(state.schedulerReads, before + 1);
     assert.equal(pending.f.count('admission'), 0);
@@ -560,7 +560,7 @@ test('Link alone cannot admit a call when the dedicated Job has no reservation',
   const { open, connect, live, state, pending } = setup();
   const client = connect(await open());
   assert.equal(await client.link(), 'prepared');
-  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(await live.carrier('inbound'), reject);
   assert.equal(state.schedulerReads, 0);
   assert.equal(await pending.journal.read('visit', pending.permit), null);
   assert.equal(state.requests.length + state.messages.length, 0);
@@ -585,7 +585,7 @@ test('an old reservation cannot substitute for one fresh, matching running settl
   ];
   for (const result of failures) {
     state.schedulerResult = result;
-    assert.equal(await live.carrier('inbound'), hangup);
+    assert.equal(await live.carrier('inbound'), reject);
     assert.equal(await pending.journal.read('visit', pending.permit), null);
   }
   assert.equal(state.schedulerReads, failures.length);
@@ -644,7 +644,7 @@ test('the three mounted listeners serve the same signed release and a cold Stop 
   const host = await open();
   const { link } = connect(host);
   const { f, dial, screen, incoming, render } = live;
-  assert.equal(await (await post(host.endpoints.carrier, f.twilio('inbound'))).text(), hangup);
+  assert.equal(await (await post(host.endpoints.carrier, f.twilio('inbound'))).text(), reject);
   assert.equal(await link(), 'prepared');
   await arm();
   assert.equal(state.schedulerReads, 0);
@@ -674,7 +674,7 @@ for (const field of ['link', 'operatorLink']) {
       assert.equal(await loser.link(), 'held');
       if (action === 'stop') assert.equal(await loser.stop(), 'stop_unconfirmed');
       if (action === 'take carrier traffic') {
-        assert.equal(await (await post(b.endpoints.carrier, live.f.twilio('inbound'))).text(), hangup);
+        assert.equal(await (await post(b.endpoints.carrier, live.f.twilio('inbound'))).text(), reject);
       }
       if (action === 'admit') {
         connect(a);
@@ -995,25 +995,30 @@ test('a private qualification pins one signing key for all seven carrier callbac
   const legacy = setup(undefined, undefined, ingress);
   const request = live.f.twilio('inbound', { Other: 'one + two & three' });
   const value = request.headers.get(header);
+  async function rejected(listener, packet) {
+    const reply = await post(listener, packet);
+    assert.equal(reply.status, 200);
+    assert.equal(await reply.text(), '<Response><Reject/></Response>');
+  }
   for (const other of [null, value.replace(webhookKey.id, id()), value.replace('SHA256', 'SHA1'),
     value + ',extra=unexpected', value + ', ' + value]) {
     const headers = new Headers(request.headers);
     if (other === null) headers.delete(header);
     else headers.set(header, other);
-    assert.equal((await post(endpoints.carrier, { ...request, headers })).status, 403);
+    await rejected(endpoints.carrier, { ...request, headers });
   }
   const altered = Buffer.concat([request.rawBody, Buffer.from('&Additional=changed')]);
-  assert.equal((await post(endpoints.carrier, { ...request, rawBody: altered })).status, 403);
+  await rejected(endpoints.carrier, { ...request, rawBody: altered });
   const original = legacy.live.f.twilio('inbound');
-  assert.equal((await post(endpoints.carrier, original)).status, 403);
+  await rejected(endpoints.carrier, original);
   assert.equal(clients.size, 0);
   const old = legacy.cold('public');
   original.headers.set(header, value);
-  assert.equal((await post(old.endpoints.carrier, original)).status, 403);
+  await rejected(old.endpoints.carrier, original);
   assert.equal(old.clients.size, 0);
 
   request.headers.set(header, value.replace(',', ', '));
-  assert.equal(await (await post(endpoints.carrier, request)).text(), hangup);
+  assert.equal(await (await post(endpoints.carrier, request)).text(), reject);
   assert.equal(clients.size, 2);
   const client = connect(cold('public'));
   assert.equal(await client.link(), 'prepared');
@@ -1036,7 +1041,7 @@ test('phone-only admission pins the purpose through a cold restart and a running
   await assert.rejects(open({ mode: 'alias' }), unavailable);
   const first = connect(cold('public'));
   assert.equal(await first.link(), 'prepared');
-  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(await live.carrier('inbound'), reject);
   await arm();
   const original = connect(cold('public'));
   assert.equal(await original.link(), 'verified');
@@ -1064,7 +1069,7 @@ test('an approved delivery visit can follow a closed qualification only with a f
   assert.equal(await second.connect(second.cold('public', release, prior)).link(), 'prepared');
   const client = second.connect(second.cold('public', release));
   assert.equal(await client.link(), 'verified');
-  assert.equal(await second.live.carrier('inbound'), hangup);
+  assert.equal(await second.live.carrier('inbound'), reject);
   await second.arm();
   await second.live.dial();
   assert.equal((await second.live.incoming(second.live.render())).status, 204);

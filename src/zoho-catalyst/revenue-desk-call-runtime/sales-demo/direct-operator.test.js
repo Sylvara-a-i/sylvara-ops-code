@@ -480,7 +480,7 @@ for (const transition of ['stop', 'expiry']) {
     assert.doesNotMatch((await second(prior.display)).html, /Pine|Harbor|Slow drain/);
     assert.equal(lookups.length, count);
     assert.equal(await f.read(), null);
-    assert.match(await f.post('inbound'), /<Hangup\/>/);
+    assert.equal(await f.post('inbound'), '<Response><Reject/></Response>');
     assert.equal(await f.dispatch(), 'held');
     assert.equal(await f.receive(), null);
     assert.equal(f.db.state.attempts.length, attempts);
@@ -491,7 +491,7 @@ for (const transition of ['stop', 'expiry']) {
 
     // The provider's whole-second timestamp must be unambiguously inside B.
     b.state.rest = { date_created: new Date(now()).toUTCString() };
-    assert.match(await b.post('inbound', {}, voice), /<Hangup\/>/);
+    assert.equal(await b.post('inbound', {}, voice), '<Response><Reject/></Response>');
     state.at += 1000;
     b.state.rest = { date_created: new Date(now()).toUTCString() };
     assert.match(await b.post('inbound', {}, voice), /<Play>/);

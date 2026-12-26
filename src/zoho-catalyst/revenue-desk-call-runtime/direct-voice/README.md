@@ -67,6 +67,23 @@ The existing practice operator and earlier carrier adapters remain independent.
    separate. The [analytics projection](../sales-demo/analytics-projection.js)
    contains demo timing only and cannot authorize paid usage.
 
+### Incomplete delegated responses
+
+Collect a validated intake item in memory. A [finished function item](https://developers.openai.com/api/docs/guides/live-delegation)
+can arrive before the backend finishes its response. Require the matching
+response completion, consistent usage and fresh permission before saving or
+acknowledging intake. Withdrawal takes effect immediately. A continuation
+needs its own completion.
+
+Exercise a cutoff after the correction and another after the final intake
+item. Check the original journal, handset, outbound commands and settlement.
+Expect no new intake effect from the interrupted response. Keep any valid
+usage subtotal under review. A missing close leaves final usage unknown.
+An interruption after an earlier successful save cannot undo that save.
+Reconcile the original entry without repeating the action. Replace both
+hosts together and verify their policy match with admission off. If either
+host differs, keep the route closed and restore the prior disabled pair.
+
 ## Separate hosts
 
 Use [the raw Node adapter](node-handler.js) before parsing a request or
@@ -408,6 +425,7 @@ private evidence. No full transcript, audio, credentials or caller data in logs.
 | Stage | Evidence needed before proceeding |
 | --- | --- |
 | Before a number or route | Confirm the isolated account, business and identity rules, funded service eligibility, capacity for both legs, project SIP access and approved hosting and retention. Check the jurisdiction, recorded greeting, prior recording and alternative with the responsible reviewer. |
+| Refused initial call | With separate authorization, verify the initial webhook runs before pickup. A denied initial POST must return [Reject](https://www.twilio.com/docs/voice/twiml/reject) as the first and only verb. [Hangup](https://www.twilio.com/docs/voice/twiml/hangup) as the first verb would answer a ringing call. Check the actual call status, charges, failure route and absence of a child leg independently. A refusal cannot undo a previous answer. Keep the approved alternative and Hangup after disclosure. |
 | Notice | Verify the [signed form](https://www.twilio.com/docs/usage/security) against its fixed URL. Compare the inbound Call to the approved test line and caller. Finish playback before starting a fresh [Gather](https://www.twilio.com/docs/voice/twiml/gather). Test a single affirmative choice, alternative, premature input, silence and multiple keys. Only a current affirmative decision can dial. |
 | Direct connection | Establish [TLS and SRTP](https://www.twilio.com/docs/voice/api/secure-media) on the selected leg. First prove the called party stays isolated. Correlate the signed child event, current Call and [Live session](openai-session.md). Independently compare the signed [SIP screening callback](https://www.twilio.com/docs/voice/twiml/sip) with the exact session and verify its settings before the caller can join. Headers, acceptance and socket attachment alone do not prove this. Stop if the timing or carrier fields differ. |
 | Call and outcome | Test both terminal orders, corrected digits, late events, two separate businesses, a competing worker, missing usage, interrupted storage, refusal, withdrawal and an uncertain Mail response. Independently witness the final spoken correction and actual connected interval. Match both legs and separate supplier rounding from media duration. Verify one original request, one claim, a matching receipt and no duplicate effect across restart. |

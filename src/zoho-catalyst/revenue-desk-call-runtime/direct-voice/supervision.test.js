@@ -7,7 +7,7 @@ const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
 const { directVisit } = require('./visit');
 const { createJournal } = require('./journal');
 const { fixture, NOW, parent, disputed } = require('./test-fixture');
-const { hangup } = require('./twilio');
+const { hangup, reject } = require('./twilio');
 
 test('a delayed carrier callback cannot revoke a completed call or cause an unnecessary disconnect', async () => {
   const f = fixture();
@@ -166,7 +166,7 @@ test('a lost Stop write independently suspends a visit before another worker can
       for (let i = 0; i < 60 && !f.state.end.length; ++i) await pause(50);
       assert.deepEqual(f.state.end, [parent]);
     }
-    assert.equal(await f.post('inbound'), hangup);
+    assert.equal(await f.post('inbound'), reject);
     assert.equal(await f.read(), null);
     assert.equal(await f.dispatch(), 'held');
     assert.equal(f.state.messages.length, 0);
@@ -181,7 +181,7 @@ test('loss of both Stop acknowledgements is explicit and only the local veto can
   assert.equal(await worker.stop(), 'stop_unconfirmed');
   f.db.state.unavailable = false;
   for (let i = 0; i < 60 && f.db.rows.size === 2; ++i) await pause(50);
-  assert.equal(await f.post('inbound'), hangup);
+  assert.equal(await f.post('inbound'), reject);
   assert.equal(attempts, 1);
 });
 

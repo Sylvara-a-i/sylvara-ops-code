@@ -2,8 +2,10 @@
 
 const { check } = require('../sales-demo/ledger');
 const { readBody } = require('./http-body');
+const { reject } = require('./twilio');
 
 const maximum = 112 * 1024;
+const literalPath = /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/;
 const twilioSettings = 'x-twilio-webhooks-signature-settings';
 const allowed = new Set(['content-type', 'content-length', 'x-twilio-signature', twilioSettings,
   'webhook-id', 'webhook-signature', 'webhook-timestamp', 'authorization']);
@@ -41,7 +43,7 @@ function headersFrom(raw) {
 
 async function forward(req, origin, handle, signal) {
   check(typeof req.url === 'string' && origin.length + req.url.length <= 512
-    && /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(req.url)
+    && literalPath.test(req.url)
     && (req.originalUrl === undefined || req.originalUrl === req.url)
     && req.body === undefined && req.rawBody === undefined && !req.readableEncoding
     && !req.readableDidRead && !req.readableFlowing && !req.destroyed && !req.aborted);
@@ -78,18 +80,34 @@ async function forward(req, origin, handle, signal) {
   }
 }
 
+// A failure before or outside the worker still needs a complete TwiML
+// refusal. Only a fixed carrier listener supplies its exact initial path.
+function rejectInbound(req, res, inboundPath) {
+  if (!inboundPath || req.method !== 'POST' || req.url !== inboundPath
+    || (req.originalUrl !== undefined && req.originalUrl !== inboundPath)) return false;
+  res.statusCode = 200;
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.setHeader('content-type', 'application/xml; charset=utf-8');
+  res.end(reject);
+  return true;
+}
+
 /** Attach directly to the server's raw request before any parser or router.
  * Only the private composition supplies the canonical public origin. */
 function createNodeHandler(options = {}) {
   if (options.enabled !== true) return undefined;
-  const { origin, handle, timeoutMs = 10000 } = options;
+  const { origin, handle, timeoutMs = 10000, inboundPath } = options;
   check(typeof origin === 'string' && URL.canParse(origin) && typeof handle === 'function'
     && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
+  check(inboundPath === undefined || (typeof inboundPath === 'string' && literalPath.test(inboundPath)
+    && origin.length + inboundPath.length <= 512));
   const url = new URL(origin);
   check(url.protocol === 'https:' && origin === url.origin && !url.port && url.hostname.length <= 253
     && url.hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)));
 
   return async function serve(req, res) {
+    const initial = req.method === 'POST' && req.url === inboundPath;
     const controller = new AbortController();
     const { signal } = controller;
     const abort = () => controller.abort();
@@ -127,6 +145,7 @@ function createNodeHandler(options = {}) {
       res.shouldKeepAlive = false;
       res.once('finish', () => req.destroy());
     }
+    if (initial && result.status !== 200 && rejectInbound(req, res, inboundPath)) return;
     res.statusCode = result.status;
     res.setHeader('cache-control', 'no-store');
     res.setHeader('x-content-type-options', 'nosniff');
@@ -135,4 +154,4 @@ function createNodeHandler(options = {}) {
   };
 }
 
-module.exports = { createNodeHandler };
+module.exports = { createNodeHandler, rejectInbound };

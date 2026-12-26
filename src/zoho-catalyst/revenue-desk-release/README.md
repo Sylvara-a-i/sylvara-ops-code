@@ -585,6 +585,11 @@ can share records. Two synchronized invoice views alone cannot prove payment.
    original records for independent reconciliation. Never generate a second
    invoice to resolve a difference.
 
+Run each comparison outside an existing transaction. Both individual and
+company reviews check the supplied evidence and ledger at the first and
+last clock reads. If either changes, reconcile the original records and
+repeat the comparison with fresh evidence. Do not repeat a financial action.
+
 For a simultaneous company check, use `createCompanyInvoiceReview` with
 the existing synthetic ledger set to `PRAGMA query_only = ON`. Pin a
 `companies` list with each scope, mapping and applicable first recipient

@@ -8,7 +8,7 @@ const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects
 const { demoEffects } = require('../sales-demo/demo-fixture');
 const { createDirectService, createDirectHost } = require('./index');
 const { fixture, disputed, finalNumber, NOW } = require('./test-fixture');
-const { hangup } = require('./twilio');
+const { reject } = require('./twilio');
 
 const application = (...workers) => createDirectService({ enabled: true, workers });
 const base = f => f.options.source.route.inboundWebhookUrl;
@@ -73,7 +73,7 @@ test('the private host exposes only the fixed HTTP entry and never selects by he
   }
   assert.equal((await service.handle(new Request(signed.url))).status, 405);
   signed.headers.delete('x-twilio-signature');
-  assert.equal(await (await service.handle(post(signed))).text(), hangup);
+  assert.equal(await (await service.handle(post(signed))).text(), reject);
   assert.equal(a.db.state.reads, 0);
 });
 
@@ -81,7 +81,7 @@ test('a project switch on the same signed URL needs a matching approved assignme
   const f = fixture();
   const changed = f.voice({ carrier: { ...f.options.carrier, project: 'proj_changed' } });
   const response = await application(changed).handle(post(f.twilio('inbound')));
-  assert.equal(await response.text(), hangup);
+  assert.equal(await response.text(), reject);
   assert.equal(f.db.rows.size, 2);
   assert.equal(f.state.requests.length, 0);
 });
@@ -99,7 +99,7 @@ test('one HTTP application routes simultaneous corrected calls and never dispatc
   const live = async (f, packet) => assert.equal((await handle(post(packet, base(f) + '/live'))).status, 204);
   // Same caller across both companies. A signed request on the wrong URL
   // must not spend either visit, even if another worker would accept it.
-  assert.equal(await (await handle(post(a.twilio('inbound'), base(b)))).text(), hangup);
+  assert.equal(await (await handle(post(a.twilio('inbound'), base(b)))).text(), reject);
   const visits = [a, b];
   await Promise.all(visits.map(async f => {
     assert.match(await carrier(f, 'inbound'), /<Play>/);

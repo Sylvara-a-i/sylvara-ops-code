@@ -7,7 +7,7 @@ const { loadPrivateSource } = require('./development-private-source');
 const { checkRuntime, exact } = require('./development-job/job-identity');
 const { check } = require('./ledger');
 const { handleDevelopmentInvocation } = require('../direct-voice/development-authority');
-const { createNodeHandler } = require('../direct-voice/node-handler');
+const { createNodeHandler, rejectInbound } = require('../direct-voice/node-handler');
 const { readBody } = require('../direct-voice/http-body');
 const { createTwilio, routes } = require('../direct-voice/twilio');
 
@@ -16,6 +16,7 @@ const channels = new Map([
   ['demo_direct_control', 'control'],
   ['demo_direct_link', 'operator'],
 ]);
+const carrierPath = '/server/demo_direct_carrier/admit';
 
 function enabled() {
   check(process.env.SYLVARA_DEMO_AUTHORITY === 'enabled'
@@ -29,7 +30,7 @@ function enabled() {
 function destination(origin, target, channel, pathMode, initial, path) {
   const { route } = initial.source;
   check(['public', 'mounted'].includes(pathMode) && typeof path === 'string'
-    && route.inboundWebhookUrl === origin + '/server/demo_direct_carrier/admit'
+    && route.inboundWebhookUrl === origin + carrierPath
     && initial.link.url === origin + '/server/demo_direct_control/call'
     && initial.operatorLink.url === origin + '/server/demo_direct_link/visit');
   const url = origin + (pathMode === 'mounted' ? '/server/' + target : '') + path;
@@ -47,11 +48,11 @@ function destination(origin, target, channel, pathMode, initial, path) {
   const step = routes.find(name => url === (name === 'inbound' ? base : base + '/' + name));
   check(step);
   const verifier = createTwilio({ ...initial.carrier, route }, initial.mode);
-  return { url, allowed: packet => verifier.read(step, packet) !== null };
+  return { url, allowed: packet => verifier.read(step, packet) !== null,
+    ...(step === 'inbound' && { inboundPath: path }) };
 }
 
 function prepare(req, target, channel, receivedAt, started) {
-  enabled();
   const { binding, host } = loadPrivateSource(target);
   const { origin, projectId, sourceRevision } = binding;
   const invocation = callbackHost(req, origin, projectId);
@@ -68,7 +69,7 @@ function prepare(req, target, channel, receivedAt, started) {
   const { timeoutMs } = initial;
   check(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const path = req.url;
-  const { url, allowed } = destination(origin, target, channel, pathMode, initial, path);
+  const { url, allowed, inboundPath } = destination(origin, target, channel, pathMode, initial, path);
   const deadline = started + timeoutMs;
 
   async function handle(raw) {
@@ -102,7 +103,7 @@ function prepare(req, target, channel, receivedAt, started) {
     return response;
   }
   const remaining = Math.floor(deadline - performance.now());
-  return createNodeHandler({ enabled: true, origin, timeoutMs: remaining, handle });
+  return createNodeHandler({ enabled: true, origin, timeoutMs: remaining, handle, inboundPath });
 }
 
 // The builder compiles exactly one target into each entry. An invocation
@@ -113,10 +114,16 @@ module.exports = function bind(target) {
   return async function callback(req, res) {
     const receivedAt = Date.now();
     const started = performance.now();
+    let initial;
     try {
+      enabled();
+      // Before the binding loads, only the compiled carrier role and its
+      // two exact mount forms can return a static pre-answer refusal.
+      if (channel === 'carrier' && req.method === 'POST' && [carrierPath, '/admit'].includes(req.url)) initial = req.url;
       return await prepare(req, target, channel, receivedAt, started)(req, res);
     } catch {
       if (res.destroyed || res.headersSent || res.writableEnded) return;
+      if (rejectInbound(req, res, initial)) return;
       res.statusCode = 503;
       res.setHeader('cache-control', 'no-store');
       res.end();
