@@ -117,9 +117,11 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     const observation = { release, observedAt: now(), record: structuredClone(job.record) };
     return state.schedulerResult ? state.schedulerResult(observation) : [observation];
   }
-  async function arm() {
+  async function arm(admitBefore = now() + 10000) {
     const { journal, permit } = pending;
-    const attempt = journal.seal('settlement', release, job.record.job_id);
+    const attempt = carrier.parentBudgetSeconds
+      ? { owner: journal.seal('settlement', release, job.record.job_id, admitBefore), admitBefore }
+      : journal.seal('settlement', release, job.record.job_id);
     assert.ok(await journal.claim('settlement', permit, attempt, signal()));
   }
   const key = () => ({ keySid: 'SK' + randomBytes(16).toString('hex'), secret: randomBytes(24).toString('hex') });
@@ -886,6 +888,64 @@ for (const mode of ['public', 'mounted']) {
     assert.equal(state.messages.length, 0);
   });
 }
+
+test('a running Job without time for the approved parent and its settlement cannot release a greeting', async () => {
+  for (const failure of ['legacy', 'changed', 'expired', 'slow-read', 'extra']) {
+    const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',
+      parentBudgetSeconds: 60 };
+    const { pending, initial, open, connect, live, state, job } = setup(shared);
+    const client = connect(await open());
+    assert.equal(await client.link(), 'prepared');
+    const { journal, permit } = pending;
+    const fields = ['settlement', initial.release, job.record.job_id];
+    const admitBefore = state.at + 1000;
+    const owner = journal.seal(...fields, admitBefore);
+    const attempt = failure === 'legacy' ? journal.seal(...fields) : { owner, admitBefore };
+    if (failure === 'changed') attempt.admitBefore++;
+    if (failure === 'extra') attempt.other = true;
+    assert.ok(await journal.claim('settlement', permit, attempt, signal()));
+    if (failure === 'expired') state.at = admitBefore;
+    if (failure === 'slow-read') state.schedulerResult = value => {
+      state.at = admitBefore;
+      return [value];
+    };
+    assert.equal(await client.inspect(), 'job_unconfirmed', failure);
+    assert.equal(await live.carrier('inbound'), reject, failure);
+    assert.equal(await journal.read('visit', permit), null);
+    assert.equal(live.f.count('admission'), 0);
+    assert.equal(await client.stop(), 'restoration_pending');
+  }
+});
+
+test('the last safe pickup instant does not renew when the carrier or tablet reads the same Job', async () => {
+  for (const delay of [false, true]) {
+    const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',
+      parentBudgetSeconds: 60 };
+    const { arm, cold, connect, live, state, pending } = setup(shared, undefined, 'https://authority.example.invalid');
+    const client = connect(cold('public'));
+    assert.equal(await client.link(), 'prepared');
+    await arm(state.at + 1000);
+    state.at += 999;
+    assert.equal(await client.inspect(), 'job_observed');
+    if (delay) state.schedulerResult = value => {
+      state.at++;
+      return [value];
+    };
+    const result = await live.carrier('inbound');
+    if (delay) {
+      assert.equal(result, reject);
+      assert.equal(await pending.journal.read('visit', pending.permit), null);
+    } else {
+      assert.match(result, /<Play>/);
+      // This deadline governs pickup. The admitted parent keeps its own clock.
+      state.at += 5000;
+      assert.match(await live.carrier('notice'), /<Gather /);
+      state.at += 5000;
+      assert.match(await live.carrier('choice', { Digits: '1' }), /<Dial /);
+      assert.equal(live.f.count('admission'), 1);
+    }
+  }
+});
 
 test('a cold qualification issues exactly one signed-release parent limit before the screened call', async () => {
   const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',

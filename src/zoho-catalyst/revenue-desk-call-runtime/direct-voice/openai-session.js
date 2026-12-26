@@ -3,8 +3,9 @@
 const { createHash } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { check } = require('../sales-demo/ledger');
-const { verifyIncoming, consumeIncoming, configuration, matchesSession,
-  parseFrame, toolArguments, responseTokens, verifyBackendTokens, token } = require('./openai-protocol');
+const { verifyIncoming, consumeIncoming, configuration, matchesSession, matchesBackend,
+  parseFrame, toolArguments, responseTokens, verifyBackendTokens, token,
+  sidebandEventLimit } = require('./openai-protocol');
 
 const { createCapture } = require('./conversation-capture');
 
@@ -61,6 +62,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   const delegations = new Set();
   const seenResponses = new Set();
   let backend;
+  let responseCount = 0, peakOutputTokens = null, termsMatch = true;
   let session;
   let phase = 'new';
   let socket;
@@ -196,6 +198,17 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     return 'pending';
   }
 
+  // Only called after correlating a response with its pending delegation.
+  // Aggregate usage cannot prove that every individual output fit the limit.
+  function countResponse(result) {
+    backend = addResponse(backend, result.usage);
+    if (!approved.backendServiceTier) return;
+    responseCount++;
+    peakOutputTokens = Math.max(peakOutputTokens ?? 0, result.usage.output_tokens);
+    termsMatch &&= matchesBackend(result, session.delegation.responses)
+      && peakOutputTokens <= approved.backendMaxOutputTokens;
+  }
+
   async function respond(frame) {
     const { event, event_id: eventId } = frame;
     // An interrupted backend can report useful costs even with no usable
@@ -204,7 +217,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       const pending = responses.get(frame.delegation_id);
       const result = event.response;
       if (pending?.started && result?.id === pending.id && result.status === event.type.slice('response.'.length)) {
-        try { backend = addResponse(backend, result.usage); } catch { /* Missing usage stays unknown. */ }
+        try { countResponse(result); } catch { /* Missing usage stays unknown. */ }
       }
       return stop();
     }
@@ -220,13 +233,16 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       delegations.add(delegation);
       seenResponses.add(id);
       responses.set(delegation, { id, started: true });
+      if (approved.backendServiceTier) {
+        termsMatch &&= matchesBackend(event.response, session.delegation.responses, 'created');
+      }
       return 'pending';
     }
     check(pending?.started);
     if (event.type === 'response.completed') {
       const result = event.response;
       if (result?.id !== pending.id || result.status !== 'completed') return stop();
-      try { backend = addResponse(backend, result.usage); } catch { return stop(); }
+      try { countResponse(result); } catch { return stop(); }
       if (pending.partial || (pending.tool && finalQueued)) return stop();
       if (pending.tool && await commit(pending, pending.tool) !== 'received') return 'hold';
       // A continuation must finish independently of the original response.
@@ -287,7 +303,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     // Whole supplier seconds are not customer conversation duration or a
     // substitute for the independently observed carrier end.
     const verified = phase === 'ready' && reason === 'remote_hangup' && final > 0
-      && matchesSession(frame.session, sessionId, session) && !responses.size;
+      && matchesSession(frame.session, sessionId, session, 'close') && !responses.size;
     responses.clear();
     // Unverified closes, Stop and withdrawal never release text. Drop raw
     // fragments before the first remote write, even on a lost acknowledgment.
@@ -295,6 +311,11 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     capture?.discard();
     const saved = await guarded('terminal', signal => onTerminal({
       sessionId, eventId: frame.event_id, reason, usageSeconds: final, verified,
+      ...(approved.backendServiceTier && { backendCost: Object.freeze({
+        responseCount, peakOutputTokens,
+        status: verified && responseCount > 0 && termsMatch
+          && matchesBackend(frame.session.delegation.responses, session.delegation.responses) ? 'matched' : 'held',
+      }) }),
       // On hold, retain any observed subtotal. No observation is unknown.
       backendTokens: backend ?? (verified ? Object.freeze({ inputTokens: 0, outputTokens: 0 }) : null), signal,
     }));
@@ -375,7 +396,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
         check(events.get(id) === digest);
         return Promise.resolve('replay');
       }
-      check(!finalQueued && events.size < 4096);
+      check(!finalQueued && events.size < sidebandEventLimit);
       events.set(id, digest);
       if (frame.type === 'transport.dtmf.received') {
         // Check at ingress. A key buffered during attachment or a slow draft

@@ -10,6 +10,8 @@ const { createJournal } = require('./journal');
 const { createCarrier } = require('./carrier');
 const { createIntake } = require('./intake');
 
+const closureBudgetMs = timeoutMs => timeoutMs + 5000;
+
 function context(options, visit) {
   const { effects, keySecret, timeoutMs, now } = options;
   const journal = createJournal({ effects, keySecret, release: visit.release, visit, now });
@@ -20,7 +22,7 @@ function context(options, visit) {
   async function within(action, fallback, external) {
     // Only a read-only wait can span the carrier's final action. Command,
     // storage and delivery budgets, Job expiry and visit expiry stay fixed.
-    const budget = action === intake.awaitClosure ? timeoutMs + 5000 : timeoutMs;
+    const budget = action === intake.awaitClosure ? closureBudgetMs(timeoutMs) : timeoutMs;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(budget), ...(external ? [external] : [])]);
     try {
@@ -120,4 +122,4 @@ function createVisitDisplay(options = {}, dependencies) {
   return Object.freeze({ readResult: Object.freeze(readResult) });
 }
 
-module.exports = { context, deliveryContext, createVisitDisplay, createVisitSender, createVisitReceiver };
+module.exports = { context, closureBudgetMs, deliveryContext, createVisitDisplay, createVisitSender, createVisitReceiver };

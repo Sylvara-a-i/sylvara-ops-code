@@ -24,7 +24,7 @@ const originalParent = 'CA' + '1'.repeat(32);
 
 function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
   material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds, applyParentLimit,
-  keypadCue, conversation, handset = false, timing } = {}) {
+  keypadCue, conversation, handset = false, timing, backendTerms } = {}) {
   const source = company(id);
   const { route } = source;
   if (conversation) route.noticeVersion = conversation.noticeVersion;
@@ -54,7 +54,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     ...(applyParentLimit !== undefined && { applyParentLimit }), ...(keypadCue !== undefined && { keypadCue }),
     ...(conversation !== undefined && { conversation }) };
   const policy = { enabled: true, instructions: 'synthetic-' + id, voice: 'marin',
-    backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
+    backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow', ...backendTerms };
   const state = { at: base, requests: [], messages: [], commands: [], end: [], sequence: 0,
     grant: {}, confirmed: {}, approval: true, active: true };
   const now = () => state.at;
@@ -232,7 +232,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     const result = await response('response.output_item.done', { item: { type: 'function_call', status: 'completed',
       call_id: 'c_' + id, name, arguments: JSON.stringify(args) } });
     if (result === 'received') {
-      const complete = responseId => response('response.completed', { response: { id: responseId, status: 'completed',
+      const complete = responseId => response('response.completed', { response: {
+        ...state.responseTerms, id: responseId, status: 'completed',
         usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10, input_tokens_details: state.inputTokenDetails } } });
       const outcome = await complete(id);
       if (outcome === 'hold') return outcome;

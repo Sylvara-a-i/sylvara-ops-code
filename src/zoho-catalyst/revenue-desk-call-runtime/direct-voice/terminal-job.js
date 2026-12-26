@@ -1,14 +1,17 @@
 'use strict';
 
 const { setTimeout: pause } = require('node:timers/promises');
+const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/development-job/job-identity');
-const { createTerminalIdentity } = require('../sales-demo/development-job/terminal-identity');
+const { createTerminalIdentity, MAX_READ_MS } = require('../sales-demo/development-job/terminal-identity');
 const { bindDeliveryAudit } = require('../sales-demo/catalyst-effects');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { deliveryVisit } = require('./visit');
 const { createTwilioReader } = require('./twilio-transport');
-const { context } = require('./visit-context');
+const { context, closureBudgetMs } = require('./visit-context');
+
+const pollMs = 3000;
 
 // One private Function Job for a preselected visit. The scheduler supplies
 // only its own identity. The carrier and the Live process have no way to
@@ -37,11 +40,25 @@ function prepareSettlement({ accountSid, assignment, binding, release }, reader,
     check(await within(guard.verify, null, deadline));
     // Reserve once before polling. A cold process has no memory of a lost
     // Job response and may not spend another pair of carrier reads.
-    const attempt = journal.seal('settlement', release, worker.id);
+    const { parentBudgetSeconds } = visit.review;
+    let admitBefore;
     check(await within(async signal => {
-      worker.verify();
+      const at = guard.current(signal);
+      const left = worker.verify();
+      let attempt;
+      if (parentBudgetSeconds) {
+        // Allow a poll already in progress, a sleep, a closing poll, the
+        // closure wait, two scheduler checks, storage and the no-send audit.
+        // Sample wall time first so the scheduler read cannot extend it.
+        const afterCallMs = 4 * timeoutMs + pollMs + closureBudgetMs(timeoutMs) + 2 * MAX_READ_MS;
+        const end = Math.min(binding.expiresAt, at + left);
+        admitBefore = end - parentBudgetSeconds * 1000 - afterCallMs;
+        attempt = { owner: journal.seal('settlement', release, worker.id, admitBefore), admitBefore };
+      } else {
+        attempt = journal.seal('settlement', release, worker.id);
+      }
       check(await journal.claim('settlement', guard.permit, attempt, signal));
-      check(await journal.read('settlement', guard.permit) === attempt);
+      check(same(await journal.read('settlement', guard.permit), attempt));
       return guard.verify(signal);
     }, null, deadline));
     let callKey;
@@ -49,13 +66,17 @@ function prepareSettlement({ accountSid, assignment, binding, release }, reader,
       const left = worker.verify();
       check(left > timeoutMs);
       const status = await within(async signal => {
-        guard.current(signal);
+        const lookupStartedAt = guard.current(signal);
         // One bounded lookup per tick after the call is known. The
         // independent assignment and sender checks run again at closure.
         const keys = [['revoked', guard.permit]];
         if (!callKey) {
           callKey = (await carrier.original(true))?.callKey;
           if (!callKey) {
+            // Admission can commit while an earlier empty lookup is in flight.
+            // Only an empty read begun after pickup closed can retire this Job.
+            guard.current(signal);
+            if (admitBefore !== undefined) check(lookupStartedAt < admitBefore);
             check(await journal.read('revoked', guard.permit) === null);
             return 'waiting';
           }
@@ -67,7 +88,7 @@ function prepareSettlement({ accountSid, assignment, binding, release }, reader,
       }, 'held', deadline);
       if (status === 'closing') return;
       check(status === 'waiting');
-      await pause(3000, undefined, { signal: deadline });
+      await pause(pollMs, undefined, { signal: deadline });
     }
     check(false);
   }

@@ -49,17 +49,30 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
   // Only the private Development authority requires a dedicated Job. Link
   // must remain possible before it starts, and a failed Job must never
   // prevent refusal, withdrawal, Stop or terminal readback.
-  async function requireSettlement(signal) {
-    if (readRunningSettlement === undefined) return;
-    await verifyReservation(await read('settlement', permit), signal);
+  async function requireSettlement(signal, beforePickup = false) {
+    if (readRunningSettlement === undefined) return expiresAt;
+    return verifyReservation(await read('settlement', permit), signal, beforePickup);
   }
 
-  async function verifyReservation(attempt, signal) {
+  async function verifyReservation(attempt, signal, beforePickup = false) {
     check(attempt !== null);
-    const reserved = id => attempt === seal('settlement', release, id);
+    // A running scheduler entry cannot tell us when this invocation will end.
+    // New phone reservations pin one last pickup instant. Never restart that
+    // clock on inspection, a cold worker or a repeated scheduler read.
+    let admitBefore = expiresAt;
+    if (parentBudgetSeconds) {
+      admitBefore = attempt.admitBefore;
+      check(Number.isSafeInteger(admitBefore) && admitBefore > opensAt
+        && admitBefore <= expiresAt - parentBudgetSeconds * 1000);
+      if (beforePickup) check(guard.current(signal) < admitBefore);
+    }
+    const reserved = id => parentBudgetSeconds
+      ? same(attempt, { owner: seal('settlement', release, id, admitBefore), admitBefore })
+      : attempt === seal('settlement', release, id);
     const id = await readRunningSettlement(signal, reserved);
-    guard.current(signal);
-    check(reserved(id));
+    const at = guard.current(signal);
+    check(reserved(id) && (!beforePickup || at < admitBefore));
+    return admitBefore;
   }
 
   async function recordedCall(optional) {
@@ -102,10 +115,12 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
     dialSeconds(guard.current(signal), greetingMs);
     await guard.verify(signal);
     check(await original(true) === null);
-    await requireSettlement(signal);
+    const admitBefore = await requireSettlement(signal, true);
     await guard.verify(signal);
     check(await original(true) === null);
-    dialSeconds(guard.current(signal), greetingMs);
+    const at = guard.current(signal);
+    check(at < admitBefore);
+    dialSeconds(at, greetingMs);
   }
 
   const terminalEvents = ['ended', 'hangup', 'bridged', 'terminal'];
@@ -181,21 +196,25 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
       check(visit === null && parent === null);
     };
     await unclaimed();
-    await requireSettlement(signal);
+    const admitBefore = await requireSettlement(signal, true);
     const parent = await live(parentSid, null, signal, unclaimed);
     check(parent);
     const call = { parentSid, callKey, release, offeredAt: receivedAt };
     if (parentBudgetSeconds) call.createdAt = parent.created;
-    dialSeconds(await open(callKey, signal), greetingMs, call);
+    function checkPickup(at) {
+      check(at < admitBefore);
+      dialSeconds(at, greetingMs, call);
+    }
+    checkPickup(await open(callKey, signal));
     check(await claim('parent', callKey, permit, signal));
     // Admission can consume part of an answered call. Preserve trusted
     // ingress independently of the earlier carrier creation timestamp.
     check(await claim('visit', permit, call, signal));
     // Anchor the minimum playback interval after the admission reads.
     const at = await active(callKey, signal);
-    dialSeconds(at, greetingMs, call);
+    checkPickup(at);
     await record('notice', callKey, { at, revision: route.noticeVersion }, signal);
-    dialSeconds(await active(callKey, signal), greetingMs, call);
+    checkPickup(await active(callKey, signal));
     return twilio.play;
   }
 

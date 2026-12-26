@@ -4,7 +4,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { exact, preparePlan, screenText, withoutNumbers } = require('../sales-demo/evidence');
 const { check } = require('../sales-demo/ledger');
 const { scenarios, validateScenario, excludedServices, demoCompany, demoHours } = require('../sales-demo/visit-scenarios');
-const { configuration } = require('./openai-protocol');
+const { backendPolicy, configuration } = require('./openai-protocol');
 
 // The plan deliberately has no practice script. When two plumbing presets
 // support the same selection they must agree on its entire exclusion list.
@@ -59,18 +59,20 @@ function businessData(plan) {
 
 // Compile once from the exact approved selection before the host fingerprints
 // the session. Only this data projection reaches either private instruction set.
-function prepareBusinessPolicy({ source, selected, keySecret, policy: template }) {
+function prepareBusinessPolicy({ source, selected, keySecret, policy: template, mode }) {
   if (selected !== undefined) exact(selected, ['companyName', 'hours', 'services', 'serviceArea']);
   const plan = preparePlan(source, keySecret, selected);
   const data = businessData(plan);
-  exact(template, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions']);
+  const terms = backendPolicy(template);
+  exact(template, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions', ...Object.keys(terms)]);
+  check(!terms.backendServiceTier || mode === 'qualification');
   const { enabled, instructions, voice, backendModel, backendInstructions } = template;
   function bind(text) {
     check(typeof text === 'string' && text.trim() && !text.includes('"residentialPlumbingDemoV1"'));
     return text + '\n\n' + data;
   }
   const policy = Object.freeze({ enabled, instructions: bind(instructions), voice, backendModel,
-    backendInstructions: bind(backendInstructions) });
+    backendInstructions: bind(backendInstructions), ...terms });
   configuration(policy);
   return Object.freeze({ plan, policy });
 }

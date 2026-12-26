@@ -10,6 +10,7 @@ const { parseTelnyxJson: parseUniqueJson } = require('../sales-demo/telnyx-wire'
 
 const verified = new WeakSet();
 const requiredMedia = 'srtp';
+const sidebandEventLimit = 4096;
 const hints = new Set(['x-sylvara-link', 'call-id']);
 const argumentsList = [...fields, 'revision', 'terminal'];
 
@@ -88,8 +89,19 @@ function tool(name, names) {
     parameters: { type: 'object', additionalProperties: false, properties, required: [...names] } };
 }
 
+// Preserve the original wire payload and release fingerprint when absent.
+// Never infer a maximum or inherit a project tier for an opted-in visit.
+function backendPolicy(policy) {
+  if (!Object.hasOwn(policy, 'backendMaxOutputTokens') && !Object.hasOwn(policy, 'backendServiceTier')) return {};
+  const { backendMaxOutputTokens, backendServiceTier } = policy;
+  check(Number.isSafeInteger(backendMaxOutputTokens) && backendMaxOutputTokens >= 16
+    && backendServiceTier === 'default');
+  return { backendMaxOutputTokens, backendServiceTier };
+}
+
 function configuration(policy) {
   const { enabled, instructions, voice, backendModel, backendInstructions } = policy;
+  const { backendMaxOutputTokens, backendServiceTier } = backendPolicy(policy);
   check(enabled === true && /^[a-z][a-z0-9_-]*$/.test(line(voice, 48))
     && /^[a-z0-9][a-z0-9._-]*$/.test(line(backendModel, 96)));
   for (const text of [instructions, backendInstructions]) {
@@ -97,6 +109,7 @@ function configuration(policy) {
   }
   return { type: 'live', model: 'gpt-live-1.2', instructions, store: false, audio: { output: { voice } },
     delegation: { type: 'responses', responses: { model: backendModel, instructions: backendInstructions,
+      ...(backendServiceTier && { service_tier: backendServiceTier, max_output_tokens: backendMaxOutputTokens }),
       include_input_audio: false, parallel_tool_calls: false, tool_choice: 'auto',
       tools: [tool('submit_intake', argumentsList), tool('withdraw_consent', [])] } } };
 }
@@ -125,17 +138,25 @@ function matchesDisabled(actual, expected, name) {
     && (!Object.hasOwn(actual, name) || actual[name] === false);
 }
 
-function matchesSession(actual, sessionId, expected) {
+function matchesBackend(actual, expected, phase) {
+  // A created event can precede the effective settings. Only tolerate
+  // omission there. Final evidence is required on every counted response.
+  return !!actual && ['model', 'service_tier', 'max_output_tokens'].every(name =>
+    (phase === 'created' && !Object.hasOwn(actual, name)) || actual[name] === expected[name]);
+}
+
+function matchesSession(actual, sessionId, expected, phase = 'start') {
   const backend = actual?.delegation?.responses;
   const planned = expected.delegation.responses;
-  // OpenAI supplies defaults and transport metadata. Compare every private
-  // setting we supplied, including the complete tool allowlist at both ends.
+  // Missing tier or limit blocks startup. At close these two fields have a
+  // separate cost hold. Keep all existing safety checks at both boundaries.
   return actual?.id === sessionId && actual.status === 'active' && actual.model === expected.model
     && actual.instructions === expected.instructions && matchesDisabled(actual, expected, 'store')
     && actual.audio?.output?.voice === expected.audio.output.voice
     && (!Object.hasOwn(actual, 'input') || isDeepStrictEqual(actual.input, []))
     && (!Object.hasOwn(actual, 'triggers') || isDeepStrictEqual(actual.triggers, []))
     && actual.delegation?.type === 'responses' && backend?.model === planned.model
+    && (phase === 'close' || !planned.service_tier || matchesBackend(backend, planned))
     && backend.instructions === planned.instructions && matchesDisabled(backend, planned, 'include_input_audio')
     && backend.parallel_tool_calls === false && backend.tool_choice === 'auto'
     && isDeepStrictEqual(backend.tools, planned.tools);
@@ -201,5 +222,6 @@ function toolArguments({ name, arguments: raw, status }) {
   return Object.freeze(args);
 }
 
-module.exports = { verifyIncoming, consumeIncoming, configuration, policyDigest, matchesSession, parseFrame,
+module.exports = { verifyIncoming, consumeIncoming, backendPolicy, configuration, policyDigest,
+  matchesSession, matchesBackend, sidebandEventLimit, parseFrame,
   toolArguments, responseTokens, verifyBackendTokens, token, webhookKey, requiredMedia };

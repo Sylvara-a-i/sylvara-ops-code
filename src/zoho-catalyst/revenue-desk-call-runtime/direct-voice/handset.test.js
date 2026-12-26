@@ -9,8 +9,8 @@ const { prepareHandsetCheck, handsetReview } = require('./handset');
 const { fixture, disputed, finalNumber, NOW } = require('./test-fixture');
 const { split } = require('./split-fixture');
 
-function setup(timing) {
-  const f = fixture('a', undefined, { mode: 'qualification', handset: true, timing });
+function setup(timing, backendTerms) {
+  const f = fixture('a', undefined, { mode: 'qualification', handset: true, timing, backendTerms });
   const { state, options } = f;
   const { keySecret, selector } = options;
   const s = split(f);
@@ -130,11 +130,99 @@ test('one inbound acknowledgment of a corrected draft yields one independently t
   assert.equal(await authority().settle(), 'held');
 });
 
+test('only a fresh qualification binds both standard tier and the operator-supplied maximum', () => {
+  const { f, settings, render } = setup('hold');
+  const { policy } = f.options;
+  const selected = { ...policy, backendServiceTier: 'default', backendMaxOutputTokens: 32 };
+  for (const patch of [{ backendServiceTier: 'default' }, { backendMaxOutputTokens: 32 },
+    { ...selected, backendServiceTier: 'auto' }, { ...selected, backendServiceTier: 'priority' },
+    ...[15, 16.5, null, '32', Number.MAX_SAFE_INTEGER + 1]
+      .map(backendMaxOutputTokens => ({ ...selected, backendMaxOutputTokens }))]) {
+    assert.throws(() => directVisit({ ...f.options, policy: { ...policy, ...patch } }));
+    assert.throws(() => render({ policy: { ...settings.policy, ...patch } }));
+  }
+  for (const mode of ['alias', 'dedicated']) assert.throws(() => fixture('a', undefined, { mode, backendTerms: selected }));
+  const release = maximum => directVisit({ ...f.options,
+    policy: { ...selected, backendMaxOutputTokens: maximum } }).release;
+  assert.notEqual(release(16), settings.release);
+  assert.notEqual(release(16), release(32));
+});
+
+test('a changed or legacy worker cannot use a qualification approved with different backend terms', async t => {
+  const s = setup('hold', { backendServiceTier: 'default', backendMaxOutputTokens: 16 });
+  const { backendMaxOutputTokens, backendServiceTier, ...previous } = s.settings.policy;
+  await s.dial();
+  const before = s.f.db.rows.size;
+  for (const policy of [previous, { ...s.settings.policy, backendMaxOutputTokens: 32 }]) {
+    const worker = s.render({ policy });
+    t.after(() => worker.shutdown());
+    await s.incoming(worker);
+    assert.equal(s.state.requests.length, 0);
+    assert.equal(s.f.db.rows.size, before);
+  }
+});
+
+test('the cold terminal reader refuses impossible or unapproved cost summaries before a write', async t => {
+  const s = setup('hold', { backendServiceTier: 'default', backendMaxOutputTokens: 16 });
+  await s.connect(t);
+  const identity = s.actions.find(action => action.action === 'attach').payload;
+  const terminal = { ...identity, eventId: 'terminal', reason: 'remote_hangup', verified: true, usageSeconds: 20,
+    backendTokens: { inputTokens: 40, outputTokens: 24 } };
+  assert.equal(await s.run('terminal', terminal), 'held');
+  const summary = { status: 'matched', responseCount: 2, peakOutputTokens: 12 };
+  for (const change of [{ status: 'billed' }, { responseCount: -1 }, { responseCount: 0 },
+    { responseCount: 1.5 }, { responseCount: 3000 }, { peakOutputTokens: 11 }, { peakOutputTokens: 17 },
+    { peakOutputTokens: 25, status: 'held' }, { peakOutputTokens: null }, { responseId: 'extra' }]) {
+    assert.equal(await s.run('terminal', { ...terminal, backendCost: { ...summary, ...change } }), 'held');
+  }
+  assert.equal(await s.run('terminal', { ...terminal, verified: false, backendCost: summary }), 'held');
+  assert.equal(await s.read('terminal'), null);
+});
+
+test('a supplier terms discrepancy preserves the corrected request and keeps cost evidence private', async t => {
+  for (const change of ['none', 'missing', 'different', 'close']) {
+    const terms = { backendServiceTier: 'default', backendMaxOutputTokens: 32 };
+    const s = setup('hold', terms);
+    const { f, state, read, authority } = s;
+    await s.connect(t);
+    const backend = state.snapshot.delegation.responses;
+    assert.equal(backend.max_output_tokens, 32);
+    assert.equal(backend.service_tier, 'default');
+    state.responseTerms = { model: backend.model, service_tier: 'default', max_output_tokens: 32 };
+    assert.equal(await s.draft(), 'received');
+    const original = state.responseTerms;
+    if (change === 'missing') state.responseTerms = {};
+    if (change === 'different') state.responseTerms = { ...original, service_tier: 'priority' };
+    assert.equal(await s.correction(), 'received');
+    state.responseTerms = original;
+    assert.equal(await s.key(), 'acknowledged');
+    if (change === 'close') {
+      state.snapshot = structuredClone(state.snapshot);
+      delete state.snapshot.delegation.responses.max_output_tokens;
+    }
+    await s.finish();
+    const terminal = await read('terminal');
+    assert.equal(terminal.verified, true);
+    assert.deepEqual(terminal.backendCost, { responseCount: 6, peakOutputTokens: 3,
+      status: change === 'none' ? 'matched' : 'held' });
+    assert.equal(await authority().settle(), 'stored');
+    assert.equal(await authority().settle(), 'reconciled');
+    const request = await read('request');
+    assert.equal(request.usage.billable, false);
+    assert.equal(Object.hasOwn(request.usage, 'backendCost'), false);
+    assert.equal(f.count('request'), 1);
+    assert.equal(state.messages.length, 0);
+  }
+});
+
 test('a cold control host refuses contradictory supplier counters before reserving the terminal', async t => {
   const s = setup('hold');
   await s.connect(t);
   const identity = s.actions.find(action => action.action === 'attach').payload;
   const usage = { inputTokens: 20, outputTokens: 2, cachedInputTokens: 7, cacheWriteTokens: 5 };
+  assert.equal(await s.run('terminal', { ...identity, eventId: 'terminal', reason: 'remote_hangup',
+    usageSeconds: 20, verified: true, backendTokens: usage,
+    backendCost: { status: 'matched', responseCount: 1, peakOutputTokens: 2 } }), 'held');
   for (const backendTokens of [
     null,
     { ...usage, cachedInputTokens: -1 }, { ...usage, cacheWriteTokens: 14 },
