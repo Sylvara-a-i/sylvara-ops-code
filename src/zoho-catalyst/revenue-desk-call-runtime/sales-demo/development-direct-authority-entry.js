@@ -1,6 +1,6 @@
 'use strict';
 
-const { timingSafeEqual } = require('node:crypto');
+const { authenticLink } = require('../direct-voice/host-link');
 const { isDeepStrictEqual } = require('node:util');
 const { callbackHost, invocationAdmin } = require('./development-invocation');
 const { loadPrivateSource } = require('./development-private-source');
@@ -37,12 +37,7 @@ function destination(origin, target, channel, pathMode, initial, path) {
   if (channel !== 'carrier') {
     const link = channel === 'control' ? initial.link : initial.operatorLink;
     check(url === link.url);
-    const expected = Buffer.from('Bearer ' + link.credential);
-    return { url, allowed({ headers }) {
-      const header = headers.get('authorization');
-      return typeof header === 'string' && Buffer.byteLength(header) === expected.length
-        && timingSafeEqual(Buffer.from(header), expected);
-    } };
+    return { url, allowed: ({ headers, rawBody }) => authenticLink(url, link.credential, headers, rawBody) };
   }
   const base = route.inboundWebhookUrl;
   const step = routes.find(name => url === (name === 'inbound' ? base : base + '/' + name));

@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
+const { createHmac, randomBytes } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { Readable } = require('node:stream');
@@ -17,6 +17,11 @@ const f = fixture('a', undefined, { prepared: false, ingress: origin });
 const link = { url: origin + '/server/' + control + '/call', credential: randomBytes(32).toString('hex') };
 const operatorLink = { url: origin + '/server/' + operator + '/visit', credential: randomBytes(32).toString('hex') };
 
+function tag(role, key = role.credential) {
+  return 'v1=' + createHmac('sha256', Buffer.from(key, 'hex'))
+    .update('sylvara-control/1\nPOST\n' + role.url + '\n{}').digest('hex');
+}
+
 // Use the real HTTP, signature and invocation checks. Stop at the handoff
 // to the authority. A denied request must never consult the visit or act.
 async function denied(target, change, afterIngress, status) {
@@ -28,7 +33,7 @@ async function denied(target, change, afterIngress, status) {
   const selected = { origin, sourceRevision: binding.sourceRevision, initial, pathMode: 'public', previousRelease: null };
   const role = target === control ? link : operatorLink;
   const { rawBody, url, headers: incoming } = target === carrier ? f.twilio('inbound')
-    : { url: role.url, rawBody: Buffer.from('{}'), headers: new Headers({ authorization: 'Bearer ' + role.credential,
+    : { url: role.url, rawBody: Buffer.from('{}'), headers: new Headers({ 'x-sylvara-signature': tag(role),
       'content-type': 'application/json' }) };
   const headers = { ...Object.fromEntries(incoming), host: new URL(origin).host,
     'x-zc-projectid': '101', 'x-zc-environment': 'development' };
@@ -99,9 +104,9 @@ test('disabled, stale, wrong-project and cross-mounted callbacks never initializ
 test('invalid carrier signatures and private role substitutions fail before SDK use', async () => {
   for (const target of [carrier, control, operator]) {
     assert.equal(await denied(target, ({ req }) => {
-      const key = target === carrier ? 'x-twilio-signature' : 'authorization';
+      const key = target === carrier ? 'x-twilio-signature' : 'x-sylvara-signature';
       req.rawHeaders[req.rawHeaders.indexOf(key) + 1] = target === carrier
-        ? 'invalid' : 'Bearer ' + (target === control ? operatorLink : link).credential;
+        ? 'invalid' : target === control ? tag(link, operatorLink.credential) : tag(operatorLink, link.credential);
     }, undefined, target === carrier ? 200 : 403), 0);
   }
 });

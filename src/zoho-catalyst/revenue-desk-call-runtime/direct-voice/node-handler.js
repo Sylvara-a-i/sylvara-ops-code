@@ -8,7 +8,7 @@ const maximum = 112 * 1024;
 const literalPath = /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/;
 const twilioSettings = 'x-twilio-webhooks-signature-settings';
 const allowed = new Set(['content-type', 'content-length', 'x-twilio-signature', twilioSettings,
-  'webhook-id', 'webhook-signature', 'webhook-timestamp', 'authorization']);
+  'webhook-id', 'webhook-signature', 'webhook-timestamp', 'authorization', 'x-sylvara-signature']);
 const forbidden = new Set(['content-encoding', 'content-transfer-encoding', 'content-range',
   'trailer', 'upgrade', 'expect', 'x-http-method-override']);
 const statuses = new Set([200, 204, 400, 403, 404, 405, 503]);
@@ -36,7 +36,7 @@ function headersFrom(raw) {
   check(length === null || (!seen.has('transfer-encoding') && /^[1-9]\d{0,5}$/.test(length)
     && Number(length) <= maximum));
   check(!seen.has(twilioSettings) || seen.has('x-twilio-signature'));
-  check([seen.has('authorization'), seen.has('x-twilio-signature'),
+  check([seen.has('authorization'), seen.has('x-sylvara-signature'), seen.has('x-twilio-signature'),
     seen.has('webhook-id') || seen.has('webhook-timestamp') || seen.has('webhook-signature')].filter(Boolean).length <= 1);
   return headers;
 }

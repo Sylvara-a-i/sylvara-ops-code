@@ -59,6 +59,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   const events = new Map();
   const calls = new Set();
   const responses = new Map();
+  const closingUsage = new Map();
   const delegations = new Set();
   const seenResponses = new Set();
   let backend;
@@ -102,6 +103,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
 
   function closeSocket() {
     clearTimeout(timer);
+    closingUsage.clear();
     const previous = socket;
     socket = undefined;
     try { previous?.close(); } catch { /* Closing WSS alone never proves SIP hangup. */ }
@@ -116,10 +118,17 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     }
     const waitForUsage = drain && phase === 'ready' && !ended;
     phase = 'hold';
+    // A response already generating can finish after Stop. Drop every tool
+    // and its arguments. Only the known delegation and response IDs survive.
+    if (waitForUsage) {
+      for (const [delegation, pending] of responses) {
+        if (pending.started && !pending.accounted) closingUsage.set(delegation, { id: pending.id });
+      }
+    }
     responses.clear();
     lifetime.abort();
     if (waitForUsage) {
-      // Allow only a final readback after Stop, with fresh authorization.
+      // Never extend the original drain window to collect a missing subtotal.
       timer = setTimeout(closeSocket, timeoutMs);
       timer.unref();
     } else closeSocket();
@@ -200,13 +209,24 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
 
   // Only called after correlating a response with its pending delegation.
   // Aggregate usage cannot prove that every individual output fit the limit.
-  function countResponse(result) {
+  function countResponse(result, pending) {
+    check(!pending.accounted);
+    pending.accounted = true;
     backend = addResponse(backend, result.usage);
     if (!approved.backendServiceTier) return;
     responseCount++;
     peakOutputTokens = Math.max(peakOutputTokens ?? 0, result.usage.output_tokens);
     termsMatch &&= matchesBackend(result, session.delegation.responses)
       && peakOutputTokens <= approved.backendMaxOutputTokens;
+  }
+
+  // This path has no tool, writer, reply or continuation. Even a matching
+  // completion remains an observed subtotal on a held, unverified session.
+  function closingCompletion(frame) {
+    const id = closingUsage.get(frame.delegation_id)?.id;
+    return !ended && id !== undefined && frame.type === 'response.event'
+      && frame.event?.type === 'response.completed' && frame.event.response?.id === id
+      && frame.event.response.status === 'completed';
   }
 
   async function respond(frame) {
@@ -217,7 +237,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       const pending = responses.get(frame.delegation_id);
       const result = event.response;
       if (pending?.started && result?.id === pending.id && result.status === event.type.slice('response.'.length)) {
-        try { countResponse(result); } catch { /* Missing usage stays unknown. */ }
+        try { countResponse(result, pending); } catch { /* Missing usage stays unknown. */ }
       }
       return stop();
     }
@@ -242,7 +262,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     if (event.type === 'response.completed') {
       const result = event.response;
       if (result?.id !== pending.id || result.status !== 'completed') return stop();
-      try { countResponse(result); } catch { return stop(); }
+      try { countResponse(result, pending); } catch { return stop(); }
       if (pending.partial || (pending.tool && finalQueued)) return stop();
       if (pending.tool && await commit(pending, pending.tool) !== 'received') return 'hold';
       // A continuation must finish independently of the original response.
@@ -275,9 +295,11 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   async function commit(pending, { eventId, callId, name, args }) {
     const withdraw = name === 'withdraw_consent';
     try {
-      check(await guarded('tool', signal => onTool({
-        sessionId, eventId, callId, name, args, signal,
-      }), withdraw ? [] : [intake.signal]) === true);
+      check(await guarded('tool', signal => {
+        // A terminal frame can arrive while the permission read is in flight.
+        check(withdraw || !finalQueued);
+        return onTool({ sessionId, eventId, callId, name, args, signal });
+      }, withdraw ? [] : [intake.signal]) === true);
       if (withdraw) return stop();
       // Acknowledgment concerns only the input. It cannot promise delivery.
       const delivery = await reply({ type: 'response.item.create', item: {
@@ -298,6 +320,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   async function terminal(frame) {
     check(frame.session?.id === sessionId);
     ended = true;
+    closingUsage.clear();
     const reason = closeReasons.has(frame.reason) ? frame.reason : 'unknown';
     const final = usageSeconds(frame.usage, seconds);
     // Whole supplier seconds are not customer conversation duration or a
@@ -336,6 +359,16 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
 
   async function apply(frame) {
     if (frame.type === 'session.closed') return terminal(frame);
+    if (phase === 'hold') {
+      // Recheck inside the ordered queue. Two different event IDs can
+      // complete the same response and Stop can overtake queued frames.
+      if (closingCompletion(frame)) {
+        const pending = closingUsage.get(frame.delegation_id);
+        closingUsage.delete(frame.delegation_id);
+        try { countResponse(frame.event.response, pending); } catch { /* Unconfirmed usage stays unknown. */ }
+      }
+      return 'hold';
+    }
     check(phase === 'attached' || phase === 'ready');
     if (frame.type === 'session.started') {
       check(phase === 'attached' && matchesSession(frame.session, sessionId, session));
@@ -373,7 +406,9 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       check(draining || ['attaching', 'attached', 'ready'].includes(phase));
       const frame = parseFrame(raw);
       check(frame.session_id === undefined || frame.session_id === sessionId);
-      if (draining && frame.type !== 'session.closed') return Promise.resolve('hold');
+      if (draining && frame.type !== 'session.closed' && (finalQueued || !closingCompletion(frame))) {
+        return Promise.resolve('hold');
+      }
       if (['error', 'transport.failed', 'session.updated'].includes(frame.type)) return halt(false);
       // Audio never enters the queue. Enable bounded text only for the
       // expressly approved test after start, never during attachment replay.
