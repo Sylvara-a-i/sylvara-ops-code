@@ -731,3 +731,41 @@ test('late or conflicting decisions, repeated tool IDs and altered replay eviden
   first.usage.seconds = 5;
   assert.equal(await h.receive(JSON.stringify(first)), 'hold');
 });
+
+test('Stop keeps a known completion subtotal once, without allowing its pending tool', async () => {
+  const f = fixture();
+  await f.start();
+  await f.begin();
+  await f.call();
+  assert.equal(await f.stop(), 'hold');
+  const unrelated = { id: 'other', status: 'completed',
+    usage: { input_tokens: 50, output_tokens: 20, total_tokens: 70 } };
+  assert.equal(await f.response('response.completed', { response: unrelated }), 'hold');
+  assert.deepEqual(await Promise.all([f.finish(), f.finish()]), ['hold', 'hold']);
+  assert.equal(await f.close({ reason: 'close_requested' }), 'hold');
+  assert.equal(f.tools.length + f.sent.length, 0);
+  assert.equal(f.terminals.length, 1);
+  assert.equal(f.terminals[0].verified, false);
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 5, outputTokens: 2 });
+});
+
+test('a final frame during the permission read prevents the pending intake from starting', async () => {
+  const reading = Promise.withResolvers();
+  const permit = Promise.withResolvers();
+  const f = fixture({ authorize({ action }) {
+    if (action !== 'tool') return true;
+    reading.resolve();
+    return permit.promise;
+  } });
+  await f.start();
+  await f.begin();
+  await f.call();
+  const pending = f.finish();
+  await reading.promise;
+  const closed = f.close();
+  permit.resolve(true);
+  assert.deepEqual(await Promise.all([pending, closed]), ['hold', 'hold']);
+  assert.equal(f.tools.length + f.sent.length, 0);
+  assert.equal(f.terminals[0].verified, false);
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 5, outputTokens: 2 });
+});

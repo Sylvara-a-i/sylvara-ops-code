@@ -14,14 +14,16 @@ const stopped = new Set(['no_local_session', 'reconciliation_pending', 'restorat
 
 // This process owns one preselected release. No input to an HTTP request
 // can select a file, project, operator, destination, credential or deadline.
-function loadLiveServer(env, version, read = readFileSync) {
+// Keep the command reader out of the settings path. A host with one file
+// reader still uses the same two fixed paths as before.
+function loadLiveServer(env, version, readSettings = readFileSync, readCommand = readSettings) {
   if (env.SYLVARA_DEMO_LIVE !== 'enabled') return undefined;
   let settings, key;
   try {
     check(!Object.hasOwn(env, 'X_ZOHO_CATALYST_ENVIRONMENT') && env.NODE_TLS_REJECT_UNAUTHORIZED !== '0');
     checkRuntime(version);
     check(typeof env.PORT === 'string' && /^[1-9]\d{0,4}$/.test(env.PORT) && Number(env.PORT) <= 65535);
-    settings = read('/etc/secrets/sylvara-demo-live.json');
+    settings = readSettings('/etc/secrets/sylvara-demo-live.json');
     check(Buffer.isBuffer(settings) && settings.length <= 256 * 1024);
     const selection = parseUniqueJson(settings);
     exact(selection, ['base', 'project', 'policy', 'release', 'previousRelease', 'expiresAt', 'maxCallSeconds',
@@ -35,7 +37,7 @@ function loadLiveServer(env, version, read = readFileSync) {
       && new URL(config.link.url).origin !== origin);
     // Keep command access in a separate, exact role document. Do not
     // reconstruct credentials from host settings or ambient variables.
-    key = read('/etc/secrets/sylvara-demo-command.json');
+    key = readCommand('/etc/secrets/sylvara-demo-command.json');
     check(Buffer.isBuffer(key) && key.length <= 2048);
     const keys = parseUniqueJson(key);
     exact(keys, ['apiKey']);

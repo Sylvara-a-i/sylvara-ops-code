@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { randomBytes, randomUUID } = require('node:crypto');
 const test = require('node:test');
-const { createHostClient, createHostReceiver } = require('./host-link');
+const { createHostClient, createHostReceiver, createVisitSender, createVisitReceiver } = require('./host-link');
 
 const hex = () => randomBytes(32).toString('hex');
 const signal = () => new AbortController().signal;
@@ -147,4 +147,38 @@ test('unknown outcomes and stalled handlers reveal no body, and both deadlines a
   assert.equal(response.status, 403);
   assert.equal(status, 'held');
   assert.deepEqual(active.map(s => s.aborted), [true, true]);
+});
+
+test('Development links sign one exact destination and body without sending the service credential', async () => {
+  const origin = 'https://demo.development.catalystserverless.com';
+  const control = origin + '/server/demo_direct_control/call';
+  const visit = origin + '/server/demo_direct_link/visit';
+  for (const [url, sender, receiver, action, status] of [
+    [control, createHostClient, createHostReceiver, 'observe', 'held'],
+    [visit, createVisitSender, createVisitReceiver, 'inspectVisit', 'job_unconfirmed'],
+  ]) {
+    const settings = { ...fixture().settings, url };
+    let deliveries = 0;
+    const handle = receiver(settings, () => { deliveries++; return status; });
+    let message;
+    const send = sender(settings, async (address, init) => {
+      message = { method: init.method, headers: init.headers, body: init.body };
+      return delivered(address, await handle(new Request(address, init)));
+    });
+    assert.equal(await send(action, { example: true }, signal()), status);
+    assert.equal(deliveries, 1);
+    const { headers, body } = message;
+    assert.match(headers['x-sylvara-signature'], /^v1=[a-f0-9]{64}$/);
+    assert.equal(new Headers(headers).has('authorization'), false);
+    assert.equal(JSON.stringify(message).includes(settings.credential), false);
+    const authorization = 'Bearer ' + settings.credential;
+    for (const change of [{ body: body + ' ' }, { headers: { ...headers, authorization } },
+      { headers: { 'Content-Type': 'application/json', authorization } }]) {
+      assert.equal((await handle(new Request(url, { ...message, ...change }))).status, 403);
+    }
+    const other = url === control ? visit : control;
+    const moved = receiver({ ...settings, url: other }, () => { deliveries++; return status; });
+    assert.equal((await moved(new Request(other, message))).status, 403);
+    assert.equal(deliveries, 1);
+  }
 });

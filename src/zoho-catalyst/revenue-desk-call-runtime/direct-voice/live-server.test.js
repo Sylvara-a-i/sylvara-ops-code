@@ -46,16 +46,21 @@ function privateFiles() {
   config.expiresAt = Date.now() + 60000;
   config.previousRelease = null;
   const buffers = [];
-  function read(path) {
-    let value;
-    if (path === '/etc/secrets/sylvara-demo-live.json') value = JSON.stringify(config);
-    else if (path === '/etc/secrets/sylvara-demo-command.json') value = command(randomBytes(32).toString('hex'));
-    else assert.fail('unrecognized test source');
-    const buf = Buffer.from(value);
-    buffers.push(buf);
-    return buf;
+  function readSettings(path) {
+    assert.equal(path, '/etc/secrets/sylvara-demo-live.json');
+    assert.equal(buffers.length, 0);
+    const settings = Buffer.from(JSON.stringify(config));
+    buffers.push(settings);
+    return settings;
   }
-  return { config, buffers, read };
+  function readCommand(path) {
+    assert.equal(path, '/etc/secrets/sylvara-demo-command.json');
+    assert.equal(buffers.length, 1);
+    const key = Buffer.from(command(randomBytes(32).toString('hex')));
+    buffers.push(key);
+    return key;
+  }
+  return { config, buffers, readSettings, readCommand };
 }
 
 test('no private configuration, listener or signal registration before explicit enablement', async () => {
@@ -67,17 +72,20 @@ test('no private configuration, listener or signal registration before explicit 
   for (const patch of [{ PORT: '0' }, { PORT: '65536' }, { PORT: '80.0' }, { PORT: '080' }, { PORT: 80 },
     { NODE_TLS_REJECT_UNAUTHORIZED: '0' }, { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }]) {
     const files = privateFiles();
-    assert.throws(() => loadLiveServer({ ...env, ...patch }, version, files.read), /configuration unavailable/);
+    assert.throws(() => loadLiveServer({ ...env, ...patch }, version, files.readSettings, files.readCommand),
+      /configuration unavailable/);
     assert.equal(files.buffers.length, 0);
   }
   for (const v of ['24.19.0', '24.22.0', '25.0.0', '24.24.0-rc.1']) {
-    assert.throws(() => loadLiveServer(env, v, privateFiles().read), /configuration unavailable/);
+    const invalid = privateFiles();
+    assert.throws(() => loadLiveServer(env, v, invalid.readSettings, invalid.readCommand), /configuration unavailable/);
+    assert.equal(invalid.buffers.length, 0);
   }
 });
 
 test('one exact release is loaded privately, invalid or duplicate settings never reach a listener', async () => {
   const files = privateFiles();
-  const options = loadLiveServer(env, '24.22.1', files.read);
+  const options = loadLiveServer(env, '24.22.1', files.readSettings, files.readCommand);
   assert.deepEqual(Object.keys(options).sort(), ['origin', 'port', 'previousRelease', 'timeoutMs', 'worker']);
   assert.equal(options.previousRelease, null);
   assert.equal(options.port, 10000);
@@ -87,33 +95,36 @@ test('one exact release is loaded privately, invalid or duplicate settings never
   assert.ok(files.buffers.every(bytes => bytes.every(b => b === 0)));
   const later = privateFiles();
   later.config.previousRelease = randomBytes(32).toString('hex');
-  assert.equal(loadLiveServer(env, version, later.read).previousRelease, later.config.previousRelease);
+  assert.equal(loadLiveServer(env, version, later.readSettings, later.readCommand).previousRelease,
+    later.config.previousRelease);
   for (const patch of [{ previousRelease: undefined }, { previousRelease: 'invalid' }, { previousRelease: 0 },
     { expiresAt: Date.now() }, { base: 'https://authority.example.invalid/demo' },
     { policy: {} }, { extra: true }, { release: null }, { timeoutMs: 5001 }]) {
     const f = privateFiles();
     Object.assign(f.config, patch);
-    assert.throws(() => loadLiveServer(env, version, f.read), /configuration unavailable/);
+    assert.throws(() => loadLiveServer(env, version, f.readSettings, f.readCommand), /configuration unavailable/);
     assert.ok(f.buffers.every(bytes => bytes.every(b => b === 0)));
   }
   const same = privateFiles();
   same.config.previousRelease = same.config.release;
-  assert.throws(() => loadLiveServer(env, version, same.read), /configuration unavailable/);
+  assert.throws(() => loadLiveServer(env, version, same.readSettings, same.readCommand), /configuration unavailable/);
   const valid = JSON.stringify(files.config);
   for (const text of ['unprintable-fixture', '{"project":"override",' + valid.slice(1),
     '{"previousRelease":null,' + valid.slice(1), 'null']) {
-    assert.throws(() => loadLiveServer(env, version, path => path.endsWith('live.json') ? Buffer.from(text) : files.read(path)),
+    let opened = false;
+    assert.throws(() => loadLiveServer(env, version, () => Buffer.from(text), () => { opened = true; }),
       { message: 'Live worker configuration unavailable.' });
+    assert.equal(opened, false);
   }
   for (const extra of [Buffer.from([239, 187, 191]), Buffer.from([255])]) {
     const bad = privateFiles();
-    assert.throws(() => loadLiveServer(env, version, path => path.endsWith('live.json') ? bad.read(path)
-      : Buffer.concat([extra, bad.read(path)])), /configuration unavailable/);
+    assert.throws(() => loadLiveServer(env, version, bad.readSettings,
+      path => Buffer.concat([extra, bad.readCommand(path)])), /configuration unavailable/);
   }
   for (const wrong of [command(files.config.webhookSecret), command(files.config.link.credential),
     command(randomBytes(32).toString('hex') + '\n'), JSON.stringify(files.config)]) {
-    assert.throws(() => loadLiveServer(env, version, path => path.endsWith('live.json')
-      ? Buffer.from(JSON.stringify(files.config)) : Buffer.from(wrong)), /configuration unavailable/);
+    assert.throws(() => loadLiveServer(env, version, () => Buffer.from(JSON.stringify(files.config)),
+      () => Buffer.from(wrong)), /configuration unavailable/);
   }
 });
 
